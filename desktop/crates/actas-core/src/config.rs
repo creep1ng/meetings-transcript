@@ -59,9 +59,12 @@ impl Default for Detection {
         Self {
             pipewire_mic: true,
             window_title: true,
-            apps: ["brave", "firefox", "chromium", "chrome", "vivaldi", "zen", "zoom", "teams", "discord", "slack"]
-                .map(String::from)
-                .to_vec(),
+            apps: [
+                "brave", "helium", "firefox", "chromium", "chrome", "vivaldi", "zen", "zoom", "teams", "discord",
+                "slack",
+            ]
+            .map(String::from)
+            .to_vec(),
             title_patterns: TitlePattern::defaults(),
             on_detect: OnDetect::Suggest,
             auto_record_titles: Vec::new(),
