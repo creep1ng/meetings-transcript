@@ -1,0 +1,162 @@
+/// Small pieces shared by the windows, painted with the desktop palette.
+namespace app
+
+pub fn ink(mut v: ui.View<Msg>, c: ui.Color, pt: f32, face: u8 = ui.FACE_REGULAR) -> ui.StyleId { v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(c) }) }
+
+/// Text on one line, as wide as it is.
+pub fn text(mut v: ui.View<Msg>, key: str, s: str, c: ui.Color, pt: f32 = 13.0, face: u8 = ui.FACE_REGULAR) {
+    let st = ink(mut v, c, pt, face)
+    v.text(key, s, st)
+}
+
+/// Text that takes the available width and wraps.
+pub fn para(mut v: ui.View<Msg>, key: str, s: str, c: ui.Color, pt: f32 = 13.0, face: u8 = ui.FACE_REGULAR, leading: f32 = 0.0) {
+    let st = v.style(ui.Style { font: ui.Font { line_height: leading, ..ui.Font.sized(pt, face) }, color: .Some(c) })
+    v.text_box(key, s, .Fill, .Hug, st)
+}
+
+/// Text on one line that ends in `…` when it does not fit in `w` points.
+pub fn clipped(mut v: ui.View<Msg>, key: str, s: str, w: f32, c: ui.Color, pt: f32, face: u8) {
+    let full = v.measure_text(s, ui.Font.sized(pt, face))
+    let st = ink(mut v, c, pt, face)
+    if full <= w { return v.text_box(key, s, .Fixed(w), .Hug, st) }
+    let keep = ui.snap_utf8_cluster(std.bytes.of_str(s), 0, s.len(), (s.len().to_f32() * (w / full)).to_u64() * 94 / 100)
+    v.text_box(key, "${s[..keep].trim()}…", .Fixed(w), .Hug, st)
+}
+
+pub fn gap(mut v: ui.View<Msg>, key: str) { v.spacer(key, .Fill, .Fixed(1.0)) }
+
+pub fn dot(mut v: ui.View<Msg>, key: str, size: f32, c: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(c), corners: .Circle })
+    v.rect(key, ui.Box { style: st, w: .Fixed(size), h: .Fixed(size) })
+}
+
+pub fn line(mut v: ui.View<Msg>, key: str, p: Palette) {
+    let st = v.style(ui.Style { bg: .Some(p.border) })
+    v.rect(key, ui.Box { style: st, h: .Fixed(1.0) })
+}
+
+pub fn pill(mut v: ui.View<Msg>, key: str, s: str, c: ui.Color, p: Palette) {
+    let st = v.style(ui.Style { bg: .Some(p.card), border_w: 1.0, border: .Some(p.tint(c, 0.5 * c.a)), corners: .Capsule, pad: ui.Insets.xy(8.0, 2.0) })
+    v.row(key, ui.Box { style: st, w: .Hug }) { mut v => text(mut v, "text", s, c, 12.0) }
+}
+
+/// A bar filled to `value` (0..1), `w` points wide.
+pub fn meter(mut v: ui.View<Msg>, key: str, value: f32, w: f32, c: ui.Color, p: Palette) {
+    let (track, fill) = (v.style(ui.Style { bg: .Some(p.card), radius: 3.0 }), v.style(ui.Style { bg: .Some(c), radius: 3.0 }))
+    v.stack(key, ui.Box { style: track, w: .Fixed(w), h: .Fixed(6.0) }) { mut v =>
+        v.rect("fill", ui.Box { style: fill, w: .Fixed(std.f32.clamp(value, 0.0, 1.0) * w), h: .Fixed(6.0) })
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Plain, Primary, Danger, Ghost }
+
+@derive(Copy)
+struct Look { rim: ui.Color = ui.Color.clear(), bg: ui.Color, hover: ui.Color, press: ui.Color, fg: ui.Color }
+
+priv fn look(k: Kind, p: Palette) -> Look {
+    match k {
+        .Plain => Look { rim: p.border, bg: p.card, hover: p.raised, press: p.raised, fg: p.fg }
+        .Primary => Look { bg: p.primary, hover: p.tint(p.primary, 0.88), press: p.tint(p.primary, 0.76), fg: p.on_primary }
+        .Danger => Look { bg: p.danger, hover: p.tint(p.danger, 0.88), press: p.tint(p.danger, 0.76), fg: p.on_danger }
+        .Ghost => Look { bg: ui.Color.clear(), hover: p.card, press: p.raised, fg: p.fg }
+    }
+}
+
+const BUTTON_H: f32 = 28.0
+
+pub fn button(mut v: ui.View<Msg>, key: str, label: str, k: Kind, p: Palette, move msg: Msg, on: bool = true) {
+    let l = look(k, p)
+    let font = ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+    let pad = ui.Insets.xy(10.0, 5.0)
+    if on {
+        let st = v.style(ui.Style { font, pad, radius: 6.0, border_w: 1.0, border: .Some(l.rim), bg: .Some(l.bg), hover_bg: .Some(l.hover), pressed_bg: .Some(l.press), color: .Some(l.fg), focus_for: v.scope_id().child(key) })
+        v.button_box(key, label, .Hug, .Fixed(BUTTON_H), st, move msg)
+        v.cursor(.Pointer)
+    } else {
+        let st = v.style(ui.Style { font, pad, radius: 6.0, border_w: 1.0, border: .Some(l.rim), bg: .Some(l.bg), color: .Some(l.fg), opacity: 0.45 })
+        v.row(key, ui.Box { w: .Hug, h: .Fixed(BUTTON_H), style: st, align: .Center }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            let s = v.style(ui.Style { font, color: .Some(l.fg) })
+            v.text("label", label, s)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Icon { Play, Pause, Gear, Close, Folder, Again, Trash, Find }
+
+/// The glyphs are strokes: the desktop toolkit has no icon font.
+pub fn icon(mut v: ui.View<Msg>, key: str, i: Icon, c: ui.Color) {
+    v.canvas(key, ui.Size { w: 16.0, h: 16.0 }) { mut x, _t =>
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink: c }
+        let path: [(f32, f32)] = match i {
+            .Close => [(4.0, 4.0), (12.0, 12.0), (-1.0, 0.0), (12.0, 4.0), (4.0, 12.0)]
+            .Folder => [(1.5, 13.0), (1.5, 3.5), (6.0, 3.5), (7.5, 5.5), (14.5, 5.5), (14.5, 13.0), (1.5, 13.0)]
+            .Trash => [(2.5, 4.0), (13.5, 4.0), (-1.0, 0.0), (6.0, 4.0), (6.0, 2.0), (10.0, 2.0), (10.0, 4.0), (-1.0, 0.0), (4.0, 4.0), (4.7, 14.0), (11.3, 14.0), (12.0, 4.0), (-1.0, 0.0), (6.8, 7.0), (6.8, 11.0), (-1.0, 0.0), (9.2, 7.0), (9.2, 11.0)]
+            .Again => [(13.4, 1.8), (13.4, 5.4), (9.8, 5.4)]
+            .Find => [(10.2, 10.2), (14.0, 14.0)]
+            _ => []
+        }
+        for n in 1..path.len {
+            let ((x0, y0), (x1, y1)) = (path[n - 1], path[n])
+            if x0 >= 0.0 && x1 >= 0.0 { x.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), st) }
+        }
+        let mid = ui.canvas.Pt.new(8.0, 8.0)
+        match i {
+            .Play => x.tri_solid(ui.canvas.Pt.new(4.0, 2.5), ui.canvas.Pt.new(13.5, 8.0), ui.canvas.Pt.new(4.0, 13.5), c, 0)
+            .Pause => for at in [5.0f32, 11.0] { x.line(ui.canvas.Pt.new(at, 3.0), ui.canvas.Pt.new(at, 13.0), ui.canvas.StrokeStyle { width: 3.0, ink: c }) }
+            .Find => x.arc(ui.canvas.Pt.new(6.5, 6.5), 4.5, 0.0, 6.2832, st)
+            .Again => x.arc(mid, 5.8, -0.45, 4.9, st)
+            .Gear => {
+                x.arc(mid, 2.2, 0.0, 6.2832, st)
+                x.arc(mid, 4.9, 0.0, 6.2832, st)
+                for n in 0..8 {
+                    let a = n.to_f32() * 0.7854
+                    let (dx, dy) = (std.f32.cos(a), std.f32.sin(a))
+                    x.line(ui.canvas.Pt.new(8.0 + dx * 5.2, 8.0 + dy * 5.2), ui.canvas.Pt.new(8.0 + dx * 7.0, 8.0 + dy * 7.0), ui.canvas.StrokeStyle { width: 2.2, ink: c })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn icon_button(mut v: ui.View<Msg>, key: str, i: Icon, name: str, p: Palette, move msg: Msg, on: bool = true, active: bool = false) {
+    let st = v.style(ui.Style { opacity: if on { 1.0 } else { 0.45 } })
+    v.stack(key, ui.Box { w: .Fixed(BUTTON_H), h: .Fixed(BUTTON_H), style: st }) { mut v =>
+        if on {
+            let hit = v.style(ui.Style { radius: 6.0, bg: .Some(if active { p.accent } else { ui.Color.clear() }), hover_bg: .Some(p.card), pressed_bg: .Some(p.raised), focus_for: v.scope_id().child("hit") })
+            v.button_box("hit", "", .Fill, .Fill, hit, move msg)
+            v.describe_label(name)
+            v.cursor(.Pointer)
+        }
+        v.col("glyph", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(6.0) }) { mut v => icon(mut v, "icon", i, p.fg) }
+    }
+}
+
+/// A row that reacts to the pointer; its contents go on top of the hit area.
+pub fn clickable(mut v: ui.View<Msg>, p: Palette, chosen: bool) -> ui.StyleId {
+    v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 6.0), bg: .Some(if chosen { p.accent } else { ui.Color.clear() }), hover_bg: .Some(if chosen { p.accent } else { p.card }), pressed_bg: .Some(if chosen { p.accent } else { p.card }) })
+}
+
+pub fn field(mut v: ui.View<Msg>, key: str, hint: str, value: str, p: Palette, send: |move str| -> Msg, left: f32 = 10.0) {
+    let st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets { left, top: 5.0, right: 10.0, bottom: 5.0 }, radius: 6.0, border_w: 1.0, bg: .Some(ui.Color.clear()), border: .Some(p.border), pressed_border: .Some(p.primary), color: .Some(if value.is_empty() { p.muted } else { p.fg }), caret_ink: .Some(p.primary) })
+    v.field(key, hint, value, ui.FieldSpec { h: .Fixed(BUTTON_H), style: st }, send)
+    v.cursor(.Text)
+}
+
+pub fn switch(mut v: ui.View<Msg>, key: str, name: str, on: bool, p: Palette, move msg: Msg) {
+    let (track, knob) = (v.style(ui.Style { corners: .Capsule, bg: .Some(if on { p.primary } else { p.raised }) }), v.style(ui.Style { corners: .Circle, bg: .Some(if on { p.on_primary } else { p.fg }) }))
+    v.stack(key, ui.Box { w: .Fixed(36.0), h: .Fixed(20.0), style: track }) { mut v =>
+        v.row("rail", ui.Box { w: .Fixed(36.0), h: .Fixed(20.0), pad: ui.Insets { left: if on { 18.0 } else { 2.0 }, top: 2.0, right: 0.0, bottom: 2.0 } }) { mut v =>
+            v.rect("knob", ui.Box { style: knob, w: .Fixed(16.0), h: .Fixed(16.0) })
+        }
+        let hit = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.clear()), focus_for: v.scope_id().child("hit") })
+        v.button_box("hit", "", .Fill, .Fill, hit, move msg)
+        v.describe_label(name)
+        v.describe_switch(on)
+        v.cursor(.Pointer)
+    }
+}

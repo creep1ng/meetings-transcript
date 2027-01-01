@@ -1,0 +1,166 @@
+/// Colours of the desktop theme.
+///
+/// Noctalia renders `packaging/noctalia-actas-theme.json` into `~/.config/actas/theme.json` every
+/// time the palette changes (a user template). Without it, the colours that Noctalia writes for
+/// Hyprland (`~/.config/hypr/noctalia.lua`) are used; failing that, Catppuccin Mocha. Noctalia's
+/// "glass" transparency makes the windows translucent, so that Hyprland blurs behind them.
+namespace app
+
+@derive(Copy, Eq)
+pub struct Scheme {
+    pub surface: u32
+    pub container: u32
+    pub highest: u32
+    pub on_surface: u32
+    pub outline: u32
+    pub primary: u32
+    pub on_primary: u32
+    pub secondary: u32
+    pub tertiary: u32
+    pub error: u32
+    pub on_error: u32
+    pub glass: bool
+}
+
+/// Keep the fallback palette out of the type definition so colour edits stay local.
+pub fn Scheme.mocha() -> Scheme {
+    Scheme {
+        surface: 0x1e1e2e, container: 0x313244, highest: 0x42435c, on_surface: 0xcdd6f4,
+        outline: 0x646883, primary: 0xcba6f7, on_primary: 0x11111b, secondary: 0xfab387,
+        tertiary: 0x94e2d5, error: 0xf38ba8, on_error: 0x11111b, glass: false
+    }
+}
+
+pub fn theme_file() -> str needs { std.sys.Env } { "${actas.config_home()}/actas/theme.json" }
+
+/// `#cba6f7` or `rgb(cba6f7)`.
+pub fn hex(s: str) -> Option<u32> {
+    let digits = s.trim().replace("#", "").replace("rgb(", "").replace(")", "")
+    if digits.len() < 6 { return .None }
+    let out: u32 = 0
+    for b in std.bytes.of_str(digits)[..6] { out = out * 16 + std.enc.hex_nibble(b)?.to_u32() }
+    .Some(out)
+}
+
+/// Sets the colour that Noctalia calls `name`.
+priv fn Scheme.set(mut s: Scheme, name: str, value: str) {
+    let .Some(c) = hex(value) else { return }
+    match name {
+        "surface" => s.surface = c
+        "surface_container" => s.container = c
+        "surface_container_highest" => s.highest = c
+        "on_surface" => s.on_surface = c
+        "outline" => s.outline = c
+        "primary" => s.primary = c
+        "on_primary" => s.on_primary = c
+        "secondary" => s.secondary = c
+        "tertiary" => s.tertiary = c
+        "error" => s.error = c
+        "on_error" => s.on_error = c
+        _ => {}
+    }
+}
+
+pub fn scheme_of_template(text: str) -> Option<Scheme> {
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    let s = Scheme.mocha()
+    for name in ["surface", "surface_container", "surface_container_highest", "on_surface", "outline", "primary", "on_primary", "secondary", "tertiary", "error", "on_error"] {
+        if v.get_view(name) is .Some(x) && x.as_str() is .Some(c) { s.set(name, c) }
+    }
+    .Some(s)
+}
+
+/// `local primary = "rgb(cba6f7)"` lines from Noctalia's Hyprland output.
+pub fn scheme_of_hyprland(text: str) -> Option<Scheme> {
+    let s = Scheme.mocha()
+    let found = false
+    for line in text.lines() {
+        let l = line.trim()
+        let eq = l.find("=") catch { std.NotFound => continue }
+        if !l.starts_with("local ") { continue }
+        let (name, value) = (l[6..eq].trim(), l[eq + 1..].trim())
+        s.set(name, value.replace("\"", ""))
+        if name == "surface" { found = true }
+    }
+    if found { .Some(s) } else { .None }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { (try actas.read_file(path)).ok() ?? "" }
+
+priv fn hypr_file() -> str needs { std.sys.Env } { "${actas.config_home()}/hypr/noctalia.lua" }
+priv fn glass_file() -> str needs { std.sys.Env } { "${actas.state_home()}/noctalia/settings.toml" }
+
+pub fn load_scheme() -> Scheme needs { std.sys.Env, std.sys.Fs } {
+    let s = scheme_of_template(read(theme_file())) ?? scheme_of_hyprland(read(hypr_file())) ?? Scheme.mocha()
+    for l in read(glass_file()).lines() { if l.replace(" ", "") == "transparency_mode=\"glass\"" { s.glass = true } }
+    s
+}
+
+priv fn modified(path: str) -> i64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+}
+
+pub fn theme_stamp() -> (i64, i64, i64) needs { std.sys.Env, std.sys.Fs } {
+    (modified(theme_file()), modified(hypr_file()), modified(glass_file()))
+}
+
+/// The colours that the windows use.
+pub struct Palette {
+    /// The main window.
+    pub bg: ui.Color
+    /// The recording panel, which lets more through.
+    pub panel: ui.Color
+    /// The window background without transparency.
+    pub solid: ui.Color
+    pub card: ui.Color
+    pub raised: ui.Color
+    pub fg: ui.Color
+    pub muted: ui.Color
+    pub border: ui.Color
+    pub accent: ui.Color
+    pub primary: ui.Color
+    pub on_primary: ui.Color
+    pub danger: ui.Color
+    pub on_danger: ui.Color
+    pub ok: ui.Color
+    pub warning: ui.Color
+    /// By `Speaker.color`.
+    pub speakers: Vec<ui.Color>
+}
+
+priv fn c(v: u32) -> ui.Color { ui.Color.from_rgb(v, 1.0) }
+
+priv fn decode(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) } }
+priv fn encode(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 } }
+
+/// What to paint over the linear value `under` so that the screen shows `over` at opacity `a` as
+/// every other program of the desktop mixes it, on the encoded values. `ui` mixes linear light,
+/// which makes a dark glass window much clearer and a tint much stronger.
+priv fn mixed(over: f32, a: f32, under: f32) -> f32 {
+    let want = decode(encode(over) * a + encode(under) * (1.0 - a))
+    std.num.max((want - under * (1.0 - a)) / a, 0.0)
+}
+
+/// `over` at opacity `a` on the window background.
+pub fn Palette.tint(p: Palette, over: ui.Color, a: f32) -> ui.Color { tint(over, a, p.bg) }
+
+priv fn tint(over: ui.Color, a: f32, bg: ui.Color) -> ui.Color {
+    if a >= 1.0 { return over }
+    ui.Color { r: mixed(over.r, a, bg.r * bg.a), g: mixed(over.g, a, bg.g * bg.a), b: mixed(over.b, a, bg.b * bg.a), a }
+}
+
+pub fn Scheme.palette(s: Scheme) -> Palette {
+    let (fg, primary, error) = (c(s.on_surface), c(s.primary), c(s.error))
+    let solid = c(s.surface)
+    // The Rust version painted the main window twice at 0.82, which is what its users know.
+    let (bg, panel) = if s.glass { (tint(solid, 0.9676, ui.Color.clear()), tint(solid, 0.82, ui.Color.clear())) } else { (solid, solid) }
+    Palette {
+        bg, panel, solid,
+        card: c(s.container), raised: c(s.highest), fg, muted: tint(fg, 0.62, bg), border: tint(c(s.outline), 0.5, bg),
+        accent: tint(primary, 0.2, bg), primary, on_primary: c(s.on_primary), danger: error, on_danger: c(s.on_error),
+        ok: c(s.tertiary), warning: c(s.secondary),
+        speakers: [primary, c(s.tertiary), c(s.secondary), error, c(0x89b4fa), c(0xa6e3a1), c(0xf9e2af), c(0x74c7ec)],
+    }
+}
+
+pub fn Palette.speaker(p: Palette, i: i64) -> ui.Color { p.speakers[std.num.max(i, 0).to_u64() % p.speakers.len()] }

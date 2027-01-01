@@ -1,0 +1,149 @@
+/// Call detection from two signals: an audio capture stream that one of the configured apps opened
+/// (PipeWire), and a window title that names the platform and the meeting (Hyprland).
+///
+/// `Detector` is a pure state machine fed with observations, so its timing rules can be tested.
+namespace daemon
+
+/// Milliseconds before an unanswered suggestion is withdrawn.
+const WITHDRAW_MS: i64 = 5000
+
+/// What the machine shows at one moment.
+pub struct Seen {
+    /// Names, as configured, of the apps with an open capture stream.
+    pub apps: Vec<str> = []
+    /// Window titles, the focused one first.
+    pub titles: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct Call { pub app: str, pub platform: Option<str> = .None, pub title: Option<str> = .None, pub raw_title: Option<str> = .None }
+
+/// The best name for the call: the meeting's, or that of its window.
+pub fn Call.name(c: Call) -> Option<str> { if c.title is .Some(_) { c.title.clone() } else { c.raw_title.clone() } }
+
+@derive(Eq)
+pub enum Action {
+    Suggest(Call)
+    AutoRecord(Call)
+    /// The call went away before the user answered.
+    Withdraw
+    /// The call that is being recorded seems over.
+    CallEnded
+}
+
+pub struct Detector {
+    active_since: Option<i64> = .None
+    missing_since: Option<i64> = .None
+    current: Option<Call> = .None
+    announced: bool = false
+    snoozed_until: i64 = 0
+    ended_reported: bool = false
+}
+
+priv fn listed(names: [str], name: str) -> bool {
+    for n in names { if n.lower() == name.lower() { return true } }
+    false
+}
+
+/// "Ahora no": suggest again later if the call goes on.
+pub fn Detector.snooze(mut d: Detector, now: i64, c: actas.Detection) {
+    d.snoozed_until = now + c.snooze_secs.to_i64() * 1000
+    d.announced = false
+}
+
+/// A recording started for the current call, by any means.
+pub fn Detector.recording_started(mut d: Detector) {
+    d.announced = true
+    d.ended_reported = false
+}
+
+/// The call behind an observation, if there is one.
+priv fn call_of(seen: Seen, titles: actas.Titles, c: actas.Detection) -> Option<Call> {
+    let app = "ventana"
+    if c.pipewire_mic {
+        let i = seen.apps.find_index({ a => !listed(c.muted_apps, a) })?
+        app = seen.apps[i].clone()
+    }
+    if c.window_title {
+        for t in seen.titles {
+            if titles.find(t) is .Some((platform, title)) { return .Some(Call { app, platform: .Some(platform), title, raw_title: .Some(t.clone()) }) }
+        }
+    }
+    if c.pipewire_mic { .Some(Call { app }) } else { .None }
+}
+
+pub fn Detector.observe(mut d: Detector, now: i64, call: Option<Call>, recording: bool, c: actas.Detection) -> Option<Action> {
+    if call is .Some(call) {
+        d.missing_since = .None
+        let since = d.active_since ?? now
+        d.active_since = .Some(since)
+        d.current = .Some(call.clone())
+        if d.announced || recording || now < d.snoozed_until || now - since < c.debounce_secs.to_i64() * 1000 { return .None }
+        d.announced = true
+        let always = if call.name() is .Some(t) { listed(c.auto_record_titles, t) } else { false }
+        if always || c.on_detect == .Record { return .Some(.AutoRecord(call.clone())) }
+        return if c.on_detect == .Suggest { .Some(.Suggest(call.clone())) } else { .None }
+    }
+    if d.active_since is .None { return .None }
+    let missing = d.missing_since ?? now
+    d.missing_since = .Some(missing)
+    if recording {
+        if d.ended_reported || now - missing < c.end_grace_secs.to_i64() * 1000 { return .None }
+        d.ended_reported = true
+        return .Some(.CallEnded)
+    }
+    if now - missing < WITHDRAW_MS { return .None }
+    let announced = d.announced
+    d = Detector { snoozed_until: d.snoozed_until }
+    if announced { .Some(.Withdraw) } else { .None }
+}
+
+priv fn prop(props: std.json.Value, key: str) -> str {
+    let .Some(v) = props.get_view(key) else { return "" }
+    if v.as_str() is .Some(s) { s } else if v.as_u64() is .Some(n) { "$n" } else { "" }
+}
+
+/// Which of `apps` hold an audio capture stream, from the output of `pw-dump`.
+pub fn capture_apps(dump: std.json.Value, apps: [str], own_pid: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..dump.len() {
+        let .Some(node) = dump.at_view(i) else { continue }
+        if prop(node, "type") != "PipeWire:Interface:Node" { continue }
+        let .Some(info) = node.get_view("info") else { continue }
+        let .Some(props) = info.get_view("props") else { continue }
+        if prop(props, "media.class") != "Stream/Input/Audio" || prop(props, "application.process.id") == "$own_pid" { continue }
+        let names = "${prop(props, "application.process.binary")}\n${prop(props, "application.name")}".lower()
+        for a in apps {
+            if names.contains(a.lower()) {
+                if !out.contains(a) { out.push(a.clone()) }
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn json_of(program: str, args: [str]) -> Option<std.json.Value> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    try { .Some(std.json.Value.parse(std.sys.Process.run_status(cmd)?.stdout)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Asks PipeWire and Hyprland. Takes some tens of milliseconds.
+pub fn observe_system(c: actas.Detection) -> Seen needs { std.sys.Process } {
+    let seen = Seen {}
+    if c.pipewire_mic {
+        if json_of("pw-dump", ["--no-colors"]) is .Some(dump) { seen.apps = capture_apps(dump, c.apps, std.sys.Process.pid()) }
+    }
+    if c.window_title {
+        if json_of("hyprctl", ["activewindow", "-j"]) is .Some(w) { seen.titles.push(prop(w, "title")) }
+        if json_of("hyprctl", ["clients", "-j"]) is .Some(all) {
+            for i in 0..all.len() { if all.at_view(i) is .Some(w) { seen.titles.push(prop(w, "title")) } }
+        }
+    }
+    seen
+}

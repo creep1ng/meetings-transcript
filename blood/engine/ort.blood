@@ -1,0 +1,75 @@
+/// ONNX Runtime sessions over `c/ort.c`.
+namespace engine
+
+pub shareable extern service Ort {
+    fn follow(parent: u32) -> bool = "actas_ort_follow"
+    fn init(@ptr lib: [u8]) -> bool = "actas_ort_init"
+    fn load(@ptr model: [u8], cuda: bool, kind: Network) -> u64 = "actas_ort_load"
+    fn free(s: u64) = "actas_ort_free"
+    fn put_f32(s: u64, @ptr name: [u8], x: [f32], dims: [i64]) -> bool = "actas_ort_f32"
+    fn put_i64(s: u64, @ptr name: [u8], x: [i64], dims: [i64]) -> bool = "actas_ort_i64"
+    fn put_i32(s: u64, @ptr name: [u8], x: [i32], dims: [i64]) -> bool = "actas_ort_i32"
+    fn run(s: u64, @ptr outputs: [u8], n: u64) -> bool = "actas_ort_run"
+    fn dims(s: u64, output: u64, mut dims: [i64]) -> u64 = "actas_ort_dims"
+    fn floats(s: u64, output: u64) -> u64 = "actas_ort_floats"
+    fn read(s: u64, output: u64, from: u64, mut dst: [f32]) -> bool = "actas_ort_read"
+    fn metadata(s: u64, @ptr key: [u8], mut dst: [u8]) -> u64 = "actas_ort_metadata"
+    fn error(mut dst: [u8]) -> u64 = "actas_ort_error"
+}
+
+const ORT_LIBS: [str; 3] = ["/usr/lib/libonnxruntime.so", "/usr/lib64/libonnxruntime.so", "/usr/local/lib/libonnxruntime.so"]
+
+/// In the same order as Network in c/ort.c.
+@repr(u32)
+pub enum Network { Encoder, Decoder, Diarizer, Voice }
+
+priv fn check(done: bool) needs { Ort } fails { actas.Err } {
+    if done { return }
+    let msg: [u8; 1024] = [0; 1024]
+    let n = Ort.error(mut msg)
+    fail actas.Err { msg: "ONNX Runtime: ${std.text.from_utf8_lossy(msg[..n])}" }
+}
+
+/// Path of the system's ONNX Runtime, or empty; `ORT_DYLIB_PATH` overrides the search.
+pub fn find_ort() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("ORT_DYLIB_PATH") is .Some(p) { return p }
+    for p in ORT_LIBS { if actas.exists(p) { return p.clone() } }
+    ""
+}
+
+priv fn init_ort(path: str) needs { Ort } fails { actas.Err } {
+    if path.is_empty() { fail actas.Err { msg: "no encuentro libonnxruntime.so (instala onnxruntime o define ORT_DYLIB_PATH)" } }
+    check(Ort.init("$path\0"))?
+}
+
+/// A loaded model. Inputs are copied when set and dropped by `run`.
+@derive(Copy)
+pub struct Model { priv raw: u64 }
+
+pub fn Model.load(path: str, cuda: bool, kind: Network) -> Model needs { Ort } fails { actas.Err } {
+    let raw = Ort.load("$path\0", cuda, kind)
+    check(raw != 0)?
+    Model { raw }
+}
+
+pub fn Model.free(m: Model) needs { Ort } { Ort.free(m.raw) }
+
+// `name` is a constant ended by a NUL: the session keeps its address until `run`.
+pub fn Model.f32(m: Model, name: [u8], x: [f32], dims: [i64]) needs { Ort } fails { actas.Err } { check(Ort.put_f32(m.raw, name, x, dims))? }
+pub fn Model.i64(m: Model, name: [u8], x: i64) needs { Ort } fails { actas.Err } { check(Ort.put_i64(m.raw, name, [x], [1]))? }
+
+/// Runs the model; `outputs` holds `n` names, each ended by a NUL.
+pub fn Model.run(m: Model, outputs: [u8], n: u64) needs { Ort } fails { actas.Err } { check(Ort.run(m.raw, outputs, n))? }
+
+pub fn Model.dim(m: Model, output: u64, axis: u64) -> u64 needs { Ort } {
+    let dims: [i64; 4] = [0; 4]
+    let _ = Ort.dims(m.raw, output, mut dims)
+    dims[axis].to_u64()
+}
+
+/// `n` floats of an output, from float `from` on.
+pub fn Model.read(m: Model, output: u64, from: u64, n: u64) -> Vec<f32> needs { Ort } fails { actas.Err } {
+    let x: Vec<f32> = Vec.filled(n, 0.0)
+    check(Ort.read(m.raw, output, from, mut x))?
+    x
+}

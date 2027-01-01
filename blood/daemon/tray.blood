@@ -1,0 +1,233 @@
+/// StatusNotifierItem icon with its menu (works in Noctalia's tray and any other host). Left click
+/// opens the popover, middle click starts or stops, right click opens the menu.
+namespace daemon
+
+const ITEM: str = "org.kde.StatusNotifierItem"
+const ITEM_PATH: str = "/StatusNotifierItem"
+const MENU: str = "com.canonical.dbusmenu"
+const MENU_PATH: str = "/MenuBar"
+const WATCHER: str = "org.kde.StatusNotifierWatcher"
+
+/// What the user picked in the tray.
+@derive(Copy, Eq)
+pub enum Pick { Popover, Toggle, Title, Pause, Mark, Stop, Record, RecordScreen, Job, Open, Source, Quit, Line }
+
+/// A menu entry; its id for the host is its position in `Pick`. A `Line` is a separator.
+@derive(Eq)
+pub struct Row { pub pick: Pick, pub label: str = "", pub enabled: bool = true }
+
+priv fn percent(p: f32) -> u64 { (p * 100.0 + 0.5).to_u64() }
+
+pub fn menu_rows(s: actas.DaemonStatus) -> Vec<Row> {
+    let rows: Vec<Row> = match s.recording {
+        .Some(r) => [
+            Row { pick: .Title, label: "${r.title} · ${actas.fmt_ms(r.elapsed_ms)}", enabled: false },
+            Row { pick: .Pause, label: if r.paused { "Reanudar" } else { "Pausar" } },
+            Row { pick: .Mark, label: "Añadir marca" },
+            Row { pick: .Stop, label: "Detener" },
+        ]
+        .None => [Row { pick: .Record, label: "Grabar" }, Row { pick: .RecordScreen, label: "Grabar con pantalla" }]
+    }
+    if s.transcribing is .Some(j) { rows.push(Row { pick: .Job, label: "Transcribiendo «${j.title}» · ${percent(j.progress)} %", enabled: false }) }
+    rows.push(Row { pick: .Line })
+    rows.push(Row { pick: .Open, label: "Abrir Actas" })
+    rows.push(Row { pick: .Source, label: "Elegir otra ventana para grabar" })
+    rows.push(Row { pick: .Line })
+    rows.push(Row { pick: .Quit, label: "Salir" })
+    rows
+}
+
+pub fn tooltip(s: actas.DaemonStatus) -> str {
+    if s.recording is .Some(r) { return "${if r.paused { "En pausa" } else { "Grabando" }} «${r.title}» · ${actas.fmt_ms(r.elapsed_ms)}" }
+    if s.suggestion is .Some(c) { return "Llamada detectada en ${c.app} — clic central para grabar" }
+    if s.transcribing is .Some(j) { return "Transcribiendo «${j.title}» · ${percent(j.progress)} %" }
+    "En espera"
+}
+
+/// A 32×32 circle or ring (ARGB32, network byte order).
+priv fn dot(alpha: f32, r: u8, g: u8, b: u8, ring: bool) -> dbus.Val {
+    let data: Vec<u8> = []
+    for y in 0..32 {
+        for x in 0..32 {
+            let (dx, dy) = (x.to_f32() - 15.5, y.to_f32() - 15.5)
+            let d = (dx * dx + dy * dy).sqrt()
+            let outer = std.f32.clamp(12.5 - d, 0.0, 1.0)
+            let inner = if ring { 1.0 - std.f32.clamp(9.5 - d, 0.0, 1.0) } else { 1.0 }
+            data.push((outer * inner * alpha).to_u8())
+            data.push(r)
+            data.push(g)
+            data.push(b)
+        }
+    }
+    .List([.Tuple([.Int(32), .Int(32), .Bytes(move data)])])
+}
+
+priv fn icon(state: str) -> dbus.Val {
+    match state {
+        "recording" => dot(255.0, 0xe5, 0x48, 0x4d, false)
+        "paused" => dot(255.0, 0xe5, 0x48, 0x4d, true)
+        "suggest" => dot(255.0, 0xf5, 0xa5, 0x24, false)
+        _ => dot(230.0, 0x9a, 0x9a, 0x9a, true)
+    }
+}
+
+priv fn attention(state: str) -> str { if state == "recording" || state == "suggest" { "NeedsAttention" } else { "Active" } }
+
+pub struct Tray { status: actas.DaemonStatus = actas.DaemonStatus {}, revision: u64 = 1 }
+
+priv fn Tray.item(t: Tray) -> Vec<dbus.Val> {
+    let state = t.status.state_name()
+    let none: dbus.Val = .List([])
+    [
+        dbus.entry("Category", "s", dbus.text("ApplicationStatus")),
+        dbus.entry("Id", "s", dbus.text("actas")),
+        dbus.entry("Title", "s", dbus.text("Actas")),
+        dbus.entry("Status", "s", dbus.text(attention(state))),
+        dbus.entry("WindowId", "i", .Int(0)),
+        dbus.entry("IconName", "s", dbus.text("")),
+        dbus.entry("IconThemePath", "s", dbus.text("")),
+        dbus.entry("IconPixmap", "a(iiay)", icon(state)),
+        dbus.entry("OverlayIconName", "s", dbus.text("")),
+        dbus.entry("OverlayIconPixmap", "a(iiay)", none.clone()),
+        dbus.entry("AttentionIconName", "s", dbus.text("")),
+        dbus.entry("AttentionIconPixmap", "a(iiay)", none.clone()),
+        dbus.entry("AttentionMovieName", "s", dbus.text("")),
+        dbus.entry("ToolTip", "(sa(iiay)ss)", .Tuple([dbus.text(""), move none, dbus.text("Actas"), dbus.text(tooltip(t.status))])),
+        dbus.entry("ItemIsMenu", "b", .Bool(false)),
+        dbus.entry("Menu", "o", dbus.text(MENU_PATH)),
+    ]
+}
+
+priv fn menu_props() -> Vec<dbus.Val> {
+    [
+        dbus.entry("Version", "u", .Uint(3)),
+        dbus.entry("TextDirection", "s", dbus.text("ltr")),
+        dbus.entry("Status", "s", dbus.text("normal")),
+        dbus.entry("IconThemePath", "as", .List([])),
+    ]
+}
+
+/// The id the host knows row `i` by; 0 is the root.
+priv fn row_id(i: u64) -> i64 { i.to_i64() + 1 }
+
+priv fn row_props(r: Row) -> dbus.Val {
+    if r.pick == .Line { return .List([dbus.entry("type", "s", dbus.text("separator"))]) }
+    .List([dbus.entry("label", "s", dbus.text(r.label.replace("_", "__"))), dbus.entry("enabled", "b", .Bool(r.enabled))])
+}
+
+priv const INTROSPECTION: str = r#"<node><interface name="org.kde.StatusNotifierItem"><method name="Activate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method><method name="SecondaryActivate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method><method name="ContextMenu"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method><method name="Scroll"><arg name="delta" type="i" direction="in"/><arg name="orientation" type="s" direction="in"/></method><signal name="NewIcon"/><signal name="NewToolTip"/><signal name="NewStatus"><arg name="status" type="s"/></signal><property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/><property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/><property name="WindowId" type="i" access="read"/><property name="IconName" type="s" access="read"/><property name="IconThemePath" type="s" access="read"/><property name="IconPixmap" type="a(iiay)" access="read"/><property name="ToolTip" type="(sa(iiay)ss)" access="read"/><property name="ItemIsMenu" type="b" access="read"/><property name="Menu" type="o" access="read"/></interface><interface name="com.canonical.dbusmenu"><method name="GetLayout"><arg name="parentId" type="i" direction="in"/><arg name="recursionDepth" type="i" direction="in"/><arg name="propertyNames" type="as" direction="in"/><arg name="revision" type="u" direction="out"/><arg name="layout" type="(ia{sv}av)" direction="out"/></method><method name="GetGroupProperties"><arg name="ids" type="ai" direction="in"/><arg name="propertyNames" type="as" direction="in"/><arg name="properties" type="a(ia{sv})" direction="out"/></method><method name="Event"><arg name="id" type="i" direction="in"/><arg name="eventId" type="s" direction="in"/><arg name="data" type="v" direction="in"/><arg name="timestamp" type="u" direction="in"/></method><method name="AboutToShow"><arg name="id" type="i" direction="in"/><arg name="needUpdate" type="b" direction="out"/></method><signal name="ItemsPropertiesUpdated"><arg name="updatedProps" type="a(ia{sv})"/><arg name="removedProps" type="a(ias)"/></signal><signal name="LayoutUpdated"><arg name="revision" type="u"/><arg name="parent" type="i"/></signal><property name="Version" type="u" access="read"/><property name="Status" type="s" access="read"/><property name="TextDirection" type="s" access="read"/></interface></node>"#
+
+/// Takes a bus name and asks the tray host to show the icon.
+pub fn Tray.register(mut b: dbus.Bus, pid: u32) needs { actas.Socket } fails { actas.Err } {
+    let name = "$ITEM-$pid-1"
+    let _ = b.start("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su", [dbus.text(name), .Uint(4)])?
+    let _ = b.start(WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem", "s", [dbus.text(name)])?
+}
+
+priv fn picks(rows: [Row]) -> Vec<Pick> { [r.pick for r in rows] }
+
+/// Tells the host what changed since the last status.
+pub fn Tray.update(mut t: Tray, mut b: dbus.Bus, move s: actas.DaemonStatus) needs { actas.Socket } fails { actas.Err } {
+    let (state, tip, rows) = (t.status.state_name(), tooltip(t.status), menu_rows(t.status))
+    t.status = move s
+    if state != t.status.state_name() {
+        b.signal(ITEM_PATH, ITEM, "NewIcon", "", [])?
+        b.signal(ITEM_PATH, ITEM, "NewStatus", "s", [dbus.text(attention(t.status.state_name()))])?
+    }
+    if tip != tooltip(t.status) { b.signal(ITEM_PATH, ITEM, "NewToolTip", "", [])? }
+    let now = menu_rows(t.status)
+    if now == rows { return }
+    if picks(now) != picks(rows) {
+        t.revision += 1
+        b.signal(MENU_PATH, MENU, "LayoutUpdated", "ui", [.Uint(t.revision), .Int(0)])?
+        return
+    }
+    let changed: Vec<dbus.Val> = [.Tuple([.Int(row_id(i)), row_props(now[i])]) for i in 0..now.len() if now[i] != rows[i]]
+    b.signal(MENU_PATH, MENU, "ItemsPropertiesUpdated", "a(ia{sv})a(ias)", [.List(move changed), .List([])])?
+}
+
+/// The row a menu event clicks, given `(id, event)`.
+priv fn clicked(rows: [Row], id: dbus.Val, event: dbus.Val) -> Option<Pick> {
+    let i = id.uint()
+    if event.str() != "clicked" || i == 0 || i > rows.len() { return .None }
+    let r = rows[i - 1]
+    if r.enabled && r.pick != .Line { .Some(r.pick) } else { .None }
+}
+
+priv fn known(path: str) -> bool { path == ITEM_PATH || path == MENU_PATH }
+
+/// Answers a call from the tray host; the result is what the user picked, if anything.
+pub fn Tray.on_call(t: Tray, mut b: dbus.Bus, m: dbus.Message) -> Option<Pick> needs { actas.Socket } fails { actas.Err } {
+    // Noctalia also probes the Ayatana path and shows one icon for each object that answers.
+    if !known(m.path) {
+        b.refuse(m, "UnknownObject")?
+        return .None
+    }
+    let rows = menu_rows(t.status)
+    let picked: Option<Pick> = .None
+    match m.member {
+        "Get" => {
+            let props: dbus.Val = .List(if m.path == MENU_PATH { menu_props() } else { t.item() })
+            if props.get(m.body[1].str()) is .Some(v) { b.reply(m, "v", [v])? } else { b.refuse(m)? }
+        }
+        "GetAll" => b.reply(m, "a{sv}", [.List(if m.path == MENU_PATH { menu_props() } else { t.item() })])?
+        "Introspect" => b.reply(m, "s", [dbus.text(INTROSPECTION)])?
+        "Activate" => {
+            picked = .Some(.Popover)
+            b.reply(m, "", [])?
+        }
+        "SecondaryActivate" => {
+            picked = .Some(.Toggle)
+            b.reply(m, "", [])?
+        }
+        "ContextMenu" | "Scroll" => b.reply(m, "", [])?
+        "GetLayout" => {
+            let children: Vec<dbus.Val> = []
+            if m.body[0].uint() == 0 && m.body[1] != .Int(0) {
+                for i in 0..rows.len() { children.push(.Var { sig: "(ia{sv}av)", val: .Tuple([.Int(row_id(i)), row_props(rows[i]), .List([])]) }) }
+            }
+            let root: Vec<dbus.Val> = [dbus.entry("children-display", "s", dbus.text("submenu"))]
+            b.reply(m, "u(ia{sv}av)", [.Uint(t.revision), .Tuple([.Int(0), .List(move root), .List(move children)])])?
+        }
+        "GetGroupProperties" => {
+            let ids = m.body[0].items()
+            let out: Vec<dbus.Val> = [.Tuple([.Int(row_id(i)), row_props(rows[i])]) for i in 0..rows.len() if ids.len() == 0 || ids.contains(.Int(row_id(i)))]
+            b.reply(m, "a(ia{sv})", [.List(move out)])?
+        }
+        "Event" => {
+            picked = clicked(rows, m.body[0], m.body[1])
+            b.reply(m, "", [])?
+        }
+        "EventGroup" => {
+            for e in m.body[0].items() { if clicked(rows, e.items()[0], e.items()[1]) is .Some(p) { picked = .Some(p) } }
+            b.reply(m, "ai", [.List([])])?
+        }
+        "AboutToShow" => b.reply(m, "b", [.Bool(false)])?
+        "AboutToShowGroup" => b.reply(m, "aiai", [.List([]), .List([])])?
+        _ => b.refuse(m)?
+    }
+    picked
+}
+
+test "the menu follows the state" {
+    let idle = menu_rows(actas.DaemonStatus {})
+    assert std.text.join([r.label.clone() for r in idle], "|") == "Grabar|Grabar con pantalla||Abrir Actas|Elegir otra ventana para grabar||Salir"
+    assert clicked(idle, .Int(1), dbus.text("clicked")) == .Some(.Record)
+    assert clicked(idle, .Int(3), dbus.text("clicked")) == .None
+    assert clicked(idle, .Int(1), dbus.text("hovered")) == .None
+    let busy = actas.DaemonStatus { transcribing: .Some(actas.JobStatus { meeting_id: "x", title: "Weekly", progress: 0.42, stage: "" }) }
+    assert menu_rows(busy)[2].label == "Transcribiendo «Weekly» · 42 %"
+    assert tooltip(busy) == "Transcribiendo «Weekly» · 42 %"
+}
+
+test "only the objects of the tray exist" {
+    assert known("/StatusNotifierItem") && known("/MenuBar")
+    assert !known("/org/ayatana/NotificationItem") && !known("/")
+}
+
+priv fn alpha(v: dbus.Val, x: u64, y: u64) -> u8 { if v.items()[0].items()[2] is .Bytes(b) { b[(y * 32 + x) * 4] } else { 7 } }
+
+test "the icon is a ring at rest and a full dot when recording" {
+    assert alpha(icon("idle"), 16, 16) == 0 && alpha(icon("idle"), 16, 5) > 200
+    assert alpha(icon("recording"), 16, 16) == 255 && alpha(icon("recording"), 0, 0) == 0
+}

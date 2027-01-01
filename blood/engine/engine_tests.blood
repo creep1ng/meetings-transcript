@@ -1,0 +1,103 @@
+/// Behaviour of voice activity, chunking and assembly, ported from the Rust tests.
+namespace engine
+
+/// Alternating stretches of silence (faint noise) and tone.
+priv fn signal(spec: [(i64, bool)]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for s in spec {
+        for _ in 0..ms_to_sample(s.0) {
+            let n = out.len()
+            out.push(if s.1 { (n.to_f32() * 0.07).sin() * 0.3 } else { ((n * 7919 % 1000).to_f32() / 1000.0 - 0.5) * 0.002 })
+        }
+    }
+    out
+}
+
+test "finds speech and bridges short pauses" {
+    let r = speech_regions(signal([(2000, false), (1000, true), (200, false), (1000, true), (3000, false), (600, true), (1000, false)]))
+    assert r.len() == 2
+    assert (r[0].start_ms - 1800).abs() <= 60 && (r[0].end_ms - 4400).abs() <= 60
+    assert r[1].len_ms() >= 600
+    assert speech_regions(signal([(5000, false)])).len() == 0
+}
+
+test "chunks respect the limit" {
+    let s = signal([(500, false), (25_000, true), (500, false)])
+    let regions = speech_regions(s)
+    let c = chunks(s, regions, 10_000)
+    assert c.len() >= 3
+    assert c.all({ r => r.len_ms() <= 10_000 })
+    assert c[0].start_ms == regions[0].start_ms
+    assert c[c.len() - 1].end_ms == regions[regions.len() - 1].end_ms
+    // Short regions are packed together; the three-second pause splits.
+    let s = signal([(1000, true), (700, false), (1000, true), (700, false), (1000, true), (3000, false), (1000, true)])
+    let regions = speech_regions(s)
+    assert regions.len() == 4
+    assert chunks(s, regions, MAX_CHUNK_MS).len() == 2
+}
+
+priv fn w(text: str, start_ms: i64, end_ms: i64, speaker: Option<u64> = .None) -> Word { Word { text: text.clone(), start_ms, end_ms, speaker } }
+
+test "words go to the speaker that overlaps most, or the nearest" {
+    let words = [w("hola", 100, 400, .None), w("qué", 850, 1250, .None), w("tal", 1500, 1800, .None), w("fin", 3500, 3700, .None), w("lejos", 9000, 9100, .None)].to_vec()
+    assign_speakers(mut words, [Turn { speaker: 0, start_ms: 0, end_ms: 1000 }, Turn { speaker: 1, start_ms: 1200, end_ms: 3000 }])
+    let got: Vec<Option<u64>> = [x.speaker for x in words]
+    assert got == [.Some(0), .Some(0), .Some(1), .Some(1), .None]
+}
+
+test "words group by speaker, sentence and pause" {
+    let (a, b): (Option<u64>, Option<u64>) = (.Some(0), .Some(1))
+    let g = group([w("Hola", 0, 300, a), w("a", 300, 400, a), w("todos", 400, 900, a), w(".", 900, 900, a), w("Empezamos", 1000, 1500, a),
+        w("ya", 1500, 2600, a), w("Vale", 2700, 3000, b), w("luego", 9000, 9500, b)], 2000, 800)
+    let texts: Vec<str> = [s.text.clone() for s in g]
+    assert texts == ["Hola a todos.", "Empezamos ya", "Vale", "luego"]
+    assert g[0].start_ms == 0 && g[0].end_ms == 900
+    // Short sentences are merged.
+    let g = group([w("Sí.", 0, 200, .None), w("Claro.", 300, 500, .None), w("Lo", 600, 700, .None), w("veo.", 700, 1200, .None)], 2000, 800)
+    assert g.len() == 1 && g[0].text == "Sí. Claro. Lo veo."
+    // Segments made only of punctuation go; opening signs stay.
+    let g = group([w(",", 0, 0, .None), w(".", 10, 10, .None), w("Hola", 5000, 5300, .None), w(".", 5300, 5300, .None)], 2000, 0)
+    assert g.len() == 1 && g[0].text == "Hola."
+    let g = group([w(".,", 0, 10, .None), w("¿Vale?", 20, 900, .None)], 2000, 0)
+    assert g[g.len() - 1].text == "¿Vale?"
+}
+
+test "the leak from the speakers is echo; your voice is not" {
+    let tone: Vec<f32> = [(i.to_f32() * 0.05).sin() * 0.3 for i in 0..16_000]
+    let quiet: Vec<f32> = [x * 0.15 for x in tone]
+    let silence: Vec<f32> = Vec.filled(16_000, 0.0)
+    assert is_echo_by_level(0, 1000, quiet, tone)
+    assert !is_echo_by_level(0, 1000, tone, tone)
+    assert !is_echo_by_level(0, 1000, tone, silence)
+    suppress_echo(mut quiet, tone)
+    assert quiet == silence
+    let mic = tone.clone()
+    suppress_echo(mut mic, tone)
+    assert mic == tone
+}
+
+test "mic segments that repeat the system track are dropped" {
+    let mic: Vec<Segment> = [
+        Segment { start_ms: 1100, end_ms: 3900, text: "el despliegue pasa jueves" },
+        Segment { start_ms: 5000, end_ms: 7000, text: "Necesito staging antes" },
+    ]
+    drop_echo(mut mic, [Segment { speaker: .Some(0), start_ms: 1000, end_ms: 4000, text: "El despliegue pasa al jueves" }])
+    assert mic.len() == 1 && mic[0].text == "Necesito staging antes"
+}
+
+test "a WAV reads back, even with a header left at zero by a crash" {
+    provide { actas.Host } {
+        let t = std.test.TempDir.with_prefix("actas")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/a.wav"
+        let tone: Vec<f32> = [(i.to_f32() * 0.05).sin() * 0.5 for i in 0..1600]
+        write_wav(path, tone)?
+        let back = read_wav(path)?
+        assert back.len() == tone.len() && (back[100] - tone[100]).abs() < 0.001
+        let bytes = std.sys.Fs.read(path)?
+        bytes.put_u32_le(4, 0)
+        bytes.put_u32_le(40, 0)
+        std.sys.Fs.write(path, bytes)?
+        assert read_wav(path)? == back
+    }
+}

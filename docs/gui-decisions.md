@@ -46,3 +46,22 @@ GStreamer 1.28, onnxruntime-cuda 1.29.
 | Barra superior | «Actas» vuelve a la biblioteca. Grabar = botón principal (solo audio) + botón «Con pantalla»; grabando = indicador con tiempo, pausa y detener. El estado del servicio, la cola y la promesa «sin red» pasan a una barra de estado inferior. | La píldora «sin red» parecía un botón y no hacía nada. |
 | Portal | Hasta dos reintentos si el portal falla por algo que no sea una cancelación. | El backend de Hyprland arranca bajo demanda y la primera petición falló con «Invalid session». |
 | Por defecto, solo audio (2026-11-03) | «Grabar», la sugerencia de llamada, el clic derecho del widget (`toggle`), las reglas «grabar siempre» y `actas start` graban solo audio. La pantalla solo se captura con «Con pantalla» o `actas start --video`. La notificación de llamada ya no ofrece vídeo. | La transcripción solo usa el audio (PipeWire). Mantener una sesión ScreenCast sobre un monitor impedía a Teams compartir esa misma pantalla y dejó el portal de Hyprland colgado. De momento el vídeo no interesa. |
+
+## Versión en Blood (2027-01-01)
+
+La aplicación de escritorio tiene una implementación en [Blood 0.0.29](../blood) que se puede
+instalar en lugar de la de Rust. La [comparación](blood-benchmark.md) incluye la CLI, el servicio,
+el motor de transcripción y las dos ventanas.
+
+| Tema | Cómo quedó | Motivo |
+| --- | --- | --- |
+| Alcance | La herramienta de Python que usa WhisperX, S3 y AWS conserva su implementación. | El escritorio procesa audio localmente con ONNX Runtime. |
+| Datos | Se comparten los ficheros, los sockets, el esquema SQLite y la salida de `actas status --json`. | El complemento de Noctalia funciona con ambas versiones. |
+| Arranque | `actas` atiende la CLI y delega las ventanas en `.actas-ui/actas`. | El widget consulta el estado con frecuencia. Puede hacerlo sin cargar las bibliotecas de presentación. |
+| Wayland | Se mantienen los eventos, la geometría y los glifos de `ui`. Cairo y Pixman componen en búferes ARGB de `wl_shm`. | Abrir el panel ya no exige crear un dispositivo gráfico o reservar un atlas en VRAM. |
+| Compatibilidad | X11 y `ACTAS_WGPU=1` usan wgpu con alfa premultiplicada mediante `app/c/glass.c`. | Se mantiene la ruta original para probarla o usar funciones gráficas que Actas todavía no necesita. |
+| Colores | Se observan la plantilla de Noctalia, la paleta de Hyprland y el ajuste de transparencia. Se compensa la diferencia entre luz lineal y sRGB. | El escritorio puede cambiar de tema sin cerrar la ventana. |
+| Opacidad | En modo cristal, ventana 0,97 y panel 0,82. En modo sólido, ambas 1. | La ventana de Rust pinta dos veces un fondo de 0,82. Se iguala la opacidad efectiva medida sobre negro y blanco. |
+| Medidor de audio | El panel recibe los niveles cada 33 ms (`{"cmd":"levels"}`) y suaviza la barra en cada fotograma. El flujo solo existe mientras el panel está abierto. | El estado se envía cada 250 ms y la barra se movía a 4 fps, también en la versión de Rust. |
+| Bandeja | El servicio solo responde en `/StatusNotifierItem` y `/MenuBar`. | Noctalia también consulta la ruta de Ayatana. Como el servicio contestaba en cualquier ruta, aparecían dos iconos. |
+| Instalación (2027-01-01) | Blood pasa a ser la versión instalada. El código de Rust se conserva en `desktop/` junto con los ficheros de instalación que ambas comparten. | El flujo diario funciona y se puede volver con `desktop/install.sh`. |

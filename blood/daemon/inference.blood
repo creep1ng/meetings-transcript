@@ -1,0 +1,102 @@
+/// CUDA and the CPU allocator retain memory even after closing the last ONNX session.
+/// One private process per active queue lets the OS reclaim both at the idle deadline.
+namespace daemon
+
+@derive(std.Json)
+struct Input { parent: u32, config: actas.Transcription, job: engine.Job }
+
+@derive(std.Json) @std.Json(tag: "event")
+enum Reply {
+    Progress { ratio: f32, stage: str }
+    Finished { result: actas.NewTranscript }
+    Failed { reason: str }
+}
+
+fn close_engine(move worker: Option<std.sys.IoChild>) needs { std.sys.Process, std.Log } {
+    if move worker is .Some(child) {
+        try { let _ = child.close()? } catch {
+            std.sys.IoError { kind, .. } => std.Log.warn("cerrando el motor: $kind")
+        }
+    }
+}
+
+fn request_engine(mut slot: Option<std.sys.IoChild>, input: Input, progress: (f32, str) -> ()) -> actas.NewTranscript needs { std.sys.Process, std.Log } fails { actas.Err } {
+    let child = if slot.take() is .Some(c) { move c } else {
+        let cmd = std.sys.command("/proc/self/exe")
+        std.sys.arg(mut cmd, "--engine")
+        let options = std.sys.SpawnOptions.piped()
+        options.stderr = .Inherit
+        try { std.sys.spawn_io(cmd, options)? } catch {
+            std.sys.IoError { kind, .. } => fail actas.Err { msg: "iniciando el motor: $kind" }
+        }
+    }
+    errdefer child.abort()
+    let result = try { exchange(mut child, input, progress)? } catch {
+        std.sys.IoError { kind, .. } => fail actas.Err { msg: "comunicación con el motor: $kind" }
+        std.json.Bad { .. } => fail actas.Err { msg: "respuesta inválida del motor" }
+        e => fail e
+    }
+    close_engine(std.mem.replace(mut slot, .Some(move child)))
+    result
+}
+
+priv fn exchange(mut child: std.sys.IoChild, input: Input, progress: (f32, str) -> ()) -> actas.NewTranscript fails { std.sys.IoError, std.json.Bad, actas.Err } {
+    child.write_all(std.bytes.of_str("${std.json.encode(input)}\n"))?
+    let lines = actas.LineReader {}
+    loop {
+        let bytes = std.bytes.Bytes.new()
+        if child.read_stdout_some(mut bytes)? == 0 { fail actas.Err { msg: "el motor se cerró sin terminar" } }
+        lines.push(bytes.view_of())
+        while lines.next() is .Some(line) {
+            match std.json.decode<Reply>(line)? {
+                .Progress { ratio, stage } => progress(ratio, stage)
+                .Finished(result) => return result
+                .Failed(reason) => fail actas.Err { msg: reason }
+            }
+        }
+    }
+}
+
+priv fn reply(message: Reply) needs { std.sys.Stdio, std.sys.Process } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(message)}\n"))? } catch {
+        std.sys.IoError { .. } => std.sys.Process.exit(1)
+    }
+}
+
+priv fn engine_loop() needs { actas.Host, std.sys.Process, engine.Fft, engine.Ort, std.Log, std.tasks.Tasks } fails { actas.Err, std.sys.IoError, std.json.Bad } {
+    let models: Vec<engine.Engine> = []
+    defer if models.try_remove(0) is .Some(e) { e.free() }
+    let config: Option<actas.Transcription> = .None
+    let lines = actas.LineReader {}
+    loop {
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut bytes)? == 0 { return }
+        lines.push(bytes.view_of())
+        while lines.next() is .Some(line) {
+            let input = std.json.decode<Input>(line)?
+            if !engine.Ort.follow(input.parent) { return }
+            if config != .Some(input.config.clone()) {
+                if models.try_remove(0) is .Some(e) { e.free() }
+                models.push(engine.Engine.load(input.config, engine.find_ort())?)
+                config = .Some(input.config.clone())
+            }
+            let started = std.time.Timer.start()
+            let shown: u64 = 0
+            let result = models[0].transcribe(input.job, { ratio, stage =>
+                if shown == 0 || started.elapsed_ms() >= shown + 500 {
+                    shown = started.elapsed_ms() + 1
+                    reply(.Progress { ratio, stage: stage.clone() })
+                }
+            })?
+            reply(.Finished { result: move result })
+        }
+    }
+}
+
+fn serve_engine() -> u8 needs { actas.Host, std.sys.Process, engine.Fft, engine.Ort, std.Log, std.tasks.Tasks } {
+    try { engine_loop()?; 0 } catch {
+        actas.Err { msg } => { reply(.Failed { reason: msg }); 1 }
+        std.json.Bad { .. } => 1
+        std.sys.IoError { .. } => 1
+    }
+}

@@ -1,0 +1,46 @@
+/// Things outside Actas: Codex in a terminal, the video player, the file manager and `curl`.
+namespace app
+
+pub fn which(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if program.contains("/") { return actas.exists(program) }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if actas.exists("$dir/$program") { return true } }
+    false
+}
+
+/// Starts a program that outlives this one, in `dir` (empty: the current one).
+pub fn detach(argv: [str], dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { actas.Err } {
+    if argv.len == 0 || !which(argv[0]) { fail actas.Err { msg: "no pude ejecutar «${if argv.len > 0 { argv[0] } else { "" }}»" } }
+    let cmd = std.sys.command("setsid")
+    std.sys.arg(mut cmd, "-f")
+    for a in argv { std.sys.arg(mut cmd, a) }
+    if !dir.is_empty() { std.sys.in_dir(mut cmd, dir) }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { kind, .. } => fail actas.Err { msg: "no pude ejecutar «${argv[0]}»: $kind" } }
+}
+
+/// The command line that opens Codex with its first message. The remaining arguments of a terminal
+/// are the command to run (kitty, foot, alacritty and wezterm `start` all accept this).
+pub fn codex_command(s: actas.Summary, title: str, transcript: str) -> Vec<str> {
+    let argv = s.terminal.clone()
+    argv.push(s.codex.clone())
+    argv.push(s.prompt.replace("{transcript}", transcript).replace("{title}", title))
+    argv
+}
+
+/// Opens an interactive Codex session in a terminal, in the folder of the meeting. The destination
+/// in Notion is decided in that conversation. This is the only path by which a transcript leaves
+/// the machine, and it only runs when the user asks.
+pub fn open_codex(s: actas.Summary, m: actas.Meeting) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { actas.Err } {
+    let transcript = "${m.dir}/transcript.md"
+    if !actas.exists(transcript) { fail actas.Err { msg: "todavía no hay transcripción" } }
+    if s.terminal.is_empty() { fail actas.Err { msg: "no hay terminal configurada" } }
+    detach(codex_command(s, m.title, transcript), m.dir)?
+}
+
+/// Opens the recording in the default player, at `at_ms` when that is mpv.
+pub fn open_video(path: str, at_ms: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { actas.Err } {
+    if which("mpv") { detach(["mpv", "--start=${at_ms.to_f64() / 1000.0}", path.clone()], "")? } else { open_folder(path)? }
+}
+
+pub fn open_folder(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { actas.Err } { detach(["xdg-open", path.clone()], "")? }

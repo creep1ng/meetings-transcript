@@ -1,0 +1,230 @@
+/// Local transcription pipeline:
+///
+/// 1. Read the two tracks the recorder wrote: `mic.wav` (you) and `system.wav` (everyone else).
+/// 2. Cut each one at silences and transcribe the chunks with Parakeet TDT 0.6B v3.
+/// 3. Diarize the system track with Sortformer.
+/// 4. Compute a voice print of each speaker with CAM++ and match it against the saved voices.
+/// 5. Group the words into segments and drop the mic echo.
+///
+/// Nothing here touches the network.
+namespace engine
+
+pub const ASR_MODEL_NAME: str = "parakeet-tdt-0.6b-v3"
+/// Shortest clip worth a voice print.
+const MIN_CLIP_MS: i64 = 1000
+
+/// Model files that are not on disk yet.
+pub fn missing_models(c: actas.Transcription) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = ["${c.asr_model}/$f" for f in ["encoder-model.onnx", "encoder-model.onnx.data", "decoder_joint-model.onnx", "vocab.txt"]]
+    files.push(c.diarization_model.clone())
+    files.push(c.embedding_model.clone())
+    let out: Vec<str> = []
+    for f in move files { if !actas.exists(f) { out.push(move f) } }
+    out
+}
+
+/// One recording to transcribe.
+@derive(std.Json)
+pub struct Job { pub mic_wav: str, pub system_wav: str, pub voices: Vec<actas.VoicePrint> = [], pub threshold: f32 }
+
+/// The loaded models. Loading takes a few seconds and ~3 GB of VRAM, so the daemon keeps them while
+/// jobs are pending and frees them when idle.
+pub struct Engine { asr: Parakeet, diar: Sortformer, voice: Model, fbank: Fbank, pub device: actas.Device }
+
+priv fn load_on(c: actas.Transcription, device: actas.Device) -> Engine needs { Ort, std.sys.Fs, std.tasks.Tasks } fails { actas.Err } {
+    let cuda = device == .Cuda
+    let (a, d, v) = scope {
+        let diar = fork { try Sortformer.load(c.diarization_model, cuda) }
+        let voice = fork { try Model.load(c.embedding_model, cuda, .Voice) }
+        let asr = try Parakeet.load(c.asr_model, cuda)
+        (move asr, diar.join_ok(), voice.join_ok())
+    }
+    if a is .Err(_) || d is .Err(_) || v is .Err(_) {
+        if a is .Ok(x) { x.free() }
+        if d is .Ok(x) { x.free() }
+        if v is .Ok(x) { x.free() }
+    }
+    Engine { asr: a?, diar: d?, voice: v?, fbank: Fbank.new(), device }
+}
+
+/// `lib` is the path of ONNX Runtime, from `find_ort`.
+pub fn Engine.load(c: actas.Transcription, lib: str) -> Engine needs { Ort, std.sys.Fs, std.Log, std.tasks.Tasks } fails { actas.Err } {
+    let missing = missing_models(c)
+    if missing.len() > 0 { fail actas.Err { msg: "faltan modelos: ${std.text.join(missing, ", ")}" } }
+    init_ort(lib)?
+    if c.device == .Cpu { return load_on(c, .Cpu)? }
+    try { load_on(c, .Cuda)? } catch {
+        actas.Err { msg } => {
+            std.Log.warn("CUDA no disponible ($msg); uso la CPU")
+            load_on(c, .Cpu)?
+        }
+    }
+}
+
+pub fn Engine.free(move e: Engine) needs { Ort } {
+    e.asr.free()
+    e.diar.free()
+    e.voice.free()
+}
+
+/// Words of one track with absolute times.
+priv fn Engine.words(e: Engine, samples: [f32], speech: [Region], progress: (f32) -> ()) -> Vec<Word> needs { Fft, Ort } fails { actas.Err } {
+    let parts = chunks(samples, speech, MAX_CHUNK_MS)
+    let total: i64 = 0
+    for c in parts { total += c.len_ms() }
+    let done: i64 = 0
+    let out: Vec<Word> = []
+    for c in parts {
+        for w in move e.asr.transcribe(part(samples, ms_to_sample(c.start_ms), ms_to_sample(c.end_ms)))? {
+            out.push(Word { start_ms: c.start_ms + w.start_ms, end_ms: c.start_ms + w.end_ms, ..w })
+        }
+        done += c.len_ms()
+        progress(done.to_f32() / total.to_f32())
+    }
+    out
+}
+
+/// Clips where only `speaker` talks, longest first, about 40 s in total.
+priv fn solo_clips(turns: [Turn], speaker: u64) -> Vec<(i64, i64)> {
+    let solo: Vec<(i64, i64)> = []
+    for t in turns {
+        if t.speaker != speaker { continue }
+        let (s, e) = (t.start_ms, t.end_ms)
+        for o in turns {
+            if o.speaker == speaker { continue }
+            if o.start_ms <= s && o.end_ms > s { s = o.end_ms }
+            if o.start_ms < e && o.end_ms >= e { e = o.start_ms }
+        }
+        if e - s >= MIN_CLIP_MS { solo.push((s, e)) }
+    }
+    solo.sort_by { a, b => (b.1 - b.0).cmp(a.1 - a.0) }
+    let budget: i64 = 40_000
+    let out: Vec<(i64, i64)> = []
+    for c in solo {
+        if budget <= 0 { break }
+        let end = std.num.min(c.1, c.0 + 10_000)
+        budget -= end - c.0
+        out.push((c.0, end))
+    }
+    out
+}
+
+/// Mean voice print of a speaker.
+priv fn Engine.voice_print(mut e: Engine, samples: [f32], clips: [(i64, i64)]) -> Option<Vec<f32>> needs { Fft, Ort } fails { actas.Err } {
+    let sum: Vec<f32> = []
+    for c in clips {
+        let feats = e.fbank.compute(part(samples, ms_to_sample(c.0), ms_to_sample(c.1)))?
+        if feats.len() == 0 { continue }
+        e.voice.f32("feats\0", feats, [1, (feats.len() / FBANK).to_i64(), FBANK.to_i64()])?
+        e.voice.run("embs\0", 1)?
+        let v = actas.normalized(e.voice.read(0, 0, e.voice.dim(0, 1))?)
+        if sum.len() == 0 { sum = move v } else { for i in 0..sum.len() { sum[i] += v[i] } }
+    }
+    if sum.len() == 0 { .None } else { .Some(actas.normalized(sum)) }
+}
+
+priv fn track(path: str, name: str) -> Vec<f32> needs { std.sys.Fs, std.Log } {
+    try { read_wav(path)? } catch {
+        actas.Err { msg } => {
+            std.Log.warn("sin pista de $name: $msg")
+            []
+        }
+    }
+}
+
+/// Runs the whole pipeline. `progress(fraction, stage)` is called often.
+pub fn Engine.transcribe(mut e: Engine, job: Job, progress: (f32, str) -> ()) -> actas.NewTranscript needs { Fft, Ort, std.sys.Fs, std.Log, std.tasks.Tasks } fails { actas.Err } {
+    progress(0.02, "Leyendo audio")
+    let mic = track(job.mic_wav, "micrófono")
+    let system = track(job.system_wav, "sistema")
+    if mic.len() == 0 && system.len() == 0 { fail actas.Err { msg: "la grabación no tiene audio" } }
+    suppress_echo(mut mic, system)
+
+    progress(0.05, "Transcribiendo tu micrófono")
+    let remote = speech_regions(system)
+    let (mic_words, turns) = scope {
+        // Each CPU session already uses the cores. Only overlap the two models on CUDA.
+        let diar = fork {
+            try {
+                if e.device == .Cuda && remote.len() > 0 {
+                    let worker = e.diar.clone()
+                    worker.diarize(system)?
+                } else { [] }
+            }
+        }
+        let words = try e.words(mic, speech_regions(mic), { f => progress(0.05 + 0.25 * f, "Transcribiendo tu micrófono") })
+        progress(0.30, "Separando hablantes")
+        (move words, diar.join_ok())
+    }
+    let mic_words = mic_words?
+    let turns = if e.device == .Cpu && remote.len() > 0 { e.diar.diarize(system)? } else { turns? }
+
+    progress(0.40, "Transcribiendo a los demás")
+    let words = e.words(system, remote, { f => progress(0.40 + 0.45 * f, "Transcribiendo a los demás") })?
+    assign_speakers(mut words, turns)
+
+    progress(0.88, "Reconociendo voces")
+    // Speakers that said something, in order of appearance; then the words nobody could be given.
+    let order: Vec<u64> = []
+    let lost = false
+    for w in words {
+        if w.speaker is .Some(k) { if !order.contains(k) { order.push(k) } } else { lost = true }
+    }
+    let speakers: Vec<actas.NewSpeaker> = [actas.NewSpeaker { track: "mic", label: "Yo" }]
+    let voices = job.voices.clone()
+    for k in order {
+        let embedding = try { e.voice_print(system, solo_clips(turns, k))? } catch {
+            actas.Err { msg } => {
+                std.Log.warn("no pude calcular la huella del hablante $k: $msg")
+                .None
+            }
+        }
+        let s = actas.NewSpeaker { track: "system", label: "Hablante ${speakers.len()}" }
+        if embedding is .Some(v) {
+            // Each saved voice names one speaker at most.
+            if actas.best_match(v, voices, job.threshold) is .Some((i, similarity)) {
+                s.voice_id = .Some(voices[i].id)
+                s.name = .Some(voices[i].name.clone())
+                s.similarity = .Some(similarity)
+                let _ = voices.try_remove(i)
+            }
+        }
+        s.embedding = move embedding
+        speakers.push(move s)
+    }
+    if lost { speakers.push(actas.NewSpeaker { track: "system", label: "Otros" }) }
+    for i in 0..words.len() {
+        let at = match words[i].speaker { .Some(k) => (try order.index_of(k)).ok() ?? order.len(), .None => order.len() }
+        words[i].speaker = .Some(at + 1)
+    }
+
+    progress(0.95, "Montando la transcripción")
+    let theirs = group(words, 2000, 1500)
+    // Echo is filtered word by word: a segment can mix your words and leaked ones.
+    mic_words.retain { w => !is_echo_by_level(w.start_ms - 80, w.end_ms + 80, mic, system) }
+    for i in 0..mic_words.len() { mic_words[i].speaker = .Some(0) }
+    let all = group(mic_words, 2000, 1500)
+    drop_echo(mut all, theirs)
+    all.append_move(move theirs)
+    all.sort_by { a, b => a.start_ms.cmp(b.start_ms) }
+
+    // "Yo" stays even if you were silent; other speakers without words go.
+    let place: Vec<Option<u64>> = []
+    let kept: Vec<actas.NewSpeaker> = []
+    for s in move speakers {
+        let i = place.len()
+        if i == 0 || all.any({ x => x.speaker == .Some(i) }) {
+            place.push(.Some(kept.len()))
+            kept.push(move s)
+        } else { place.push(.None) }
+    }
+    let device = if e.device == .Cuda { "cuda" } else { "cpu" }
+    actas.NewTranscript {
+        model: "$ASR_MODEL_NAME · $device"
+        speakers: move kept
+        segments: [
+            actas.NewSegment { speaker: if s.speaker is .Some(i) { place[i] } else { .None }, start_ms: s.start_ms, end_ms: s.end_ms, text: s.text.clone() }
+            for s in all
+        ]
+    }
+}

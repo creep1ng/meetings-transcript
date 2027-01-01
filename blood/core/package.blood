@@ -1,0 +1,13 @@
+/// Paths, configuration, the SQLite library, exports and the IPC protocol, shared by every program.
+Package {
+    name: "actas"
+    caps: [.Env, .Fs, .Clock, .Net, .Stdio]
+    deps: [
+        Dep { name: "toml", source: .Blood },
+        Dep { name: "regex", source: .Blood },
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["actas_*", "sqlite3_*", "bcopy"]
+        linux: Link { c_sources: ["c/sys.c"], c_flags: ["-std=c23", "-O2"], libs: ["sqlite3"] }
+    } }
+}

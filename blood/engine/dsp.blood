@@ -1,0 +1,188 @@
+/// Spectra and mel features. The formulas, and where they round, follow parakeet-rs 0.4 (NeMo
+/// features) and kaldi-native-fbank, so the models see what they see in the Rust version.
+namespace engine
+
+const N_FFT: u64 = 512
+const HALF: u64 = 256
+const BINS: u64 = 257
+const HOP: u64 = 160
+const WIN: u64 = 400
+const MELS: u64 = 128
+const FBANK: u64 = 80
+const PREEMPH: f32 = 0.97
+/// 2^-24, added before every logarithm.
+const LOG_GUARD: f32 = 0.000000059604645
+const TAU: f64 = 6.283185307179586
+
+/// The FFT in GStreamer returns 257 pairs of real and imaginary parts.
+pub shareable extern service Fft {
+    fn open(len: i32, inverse: i32) -> u64 = "gst_fft_f32_new"
+    fn transform(plan: u64, @ptr x: [f32], @ptr mut out: [f32]) = "gst_fft_f32_fft"
+    fn close(plan: u64) = "gst_fft_f32_free"
+}
+
+priv fn spectrum(plan: u64, x: [f32], mut power: [f32]) needs { Fft } {
+    let freq: [f32; 514] = [0.0; 514]
+    Fft.transform(plan, x, mut freq)
+    for k in 0..BINS {
+        let (re, im) = (freq[k*2], freq[k*2+1])
+        power[k] = re * re + im * im
+    }
+}
+
+/// A triangular filter: its first bin and its weights from there on.
+priv struct Filter { first: u64, weights: Vec<f32> }
+
+priv fn trim_filter(w: [f32]) -> Filter {
+    let (first, last) = (w.len(), 0u64)
+    for i in 0..w.len() {
+        if w[i] != 0.0 {
+            first = std.num.min(first, i)
+            last = i + 1
+        }
+    }
+    if first >= last { Filter { first: 0, weights: [] } } else { Filter { first, weights: w[first..last].to_vec() } }
+}
+
+priv fn Filter.apply(f: Filter, power: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..f.weights.len() { sum += f.weights[i] * power[f.first + i] }
+    sum
+}
+
+const LOG_STEP: f64 = 0.06875177742094912
+
+priv fn slaney_to_hz(mel: f64) -> f64 {
+    if mel < 15.0 { mel * 200.0 / 3.0 } else { 1000.0 * ((mel - 15.0) * LOG_STEP).exp() }
+}
+
+/// librosa's Slaney mel filters. `round` is applied to each weight.
+priv fn slaney_filters(round: f32 -> f32) -> Vec<Filter> {
+    let top = 15.0 + (8.0f64).ln() / LOG_STEP
+    let hz: Vec<f64> = [slaney_to_hz(top * i.to_f64() / (MELS + 1).to_f64()) for i in 0..MELS + 2]
+    let out: Vec<Filter> = []
+    for m in 0..MELS {
+        let norm = (2.0 / (hz[m + 2] - hz[m])).to_f32()
+        let row: Vec<f32> = []
+        for k in 0..BINS {
+            let f = k.to_f64() * RATE.to_f64() / N_FFT.to_f64()
+            let ramp = std.f64.min((f - hz[m]) / (hz[m + 1] - hz[m]), (hz[m + 2] - f) / (hz[m + 2] - hz[m + 1]))
+            row.push(round(std.f64.max(0.0, ramp).to_f32() * norm))
+        }
+        out.push(trim_filter(row))
+    }
+    out
+}
+
+/// NeMo's log-mel spectrogram: pre-emphasis, a centred 400-sample window every 10 ms, 128 filters.
+pub struct MelBank { priv window: Vec<f32>, priv filters: Vec<Filter> }
+
+/// Rounds to bfloat16, as the diarization model was trained.
+priv fn to_bf16(x: f32) -> f32 {
+    let bits = x.to_bits()
+    std.f32.from_bits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff_0000)
+}
+
+pub fn MelBank.parakeet() -> MelBank {
+    let window: Vec<f32> = [0.5 - 0.5 * ((2.0 * std.f32.PI * i.to_f32()) / (WIN.to_f32() - 1.0)).cos() for i in 0..WIN]
+    MelBank { window: move window, filters: slaney_filters { x => x } }
+}
+
+pub fn MelBank.sortformer() -> MelBank {
+    let window: Vec<f32> = [to_bf16((0.5 - 0.5 * (TAU * i.to_f64() / (WIN - 1).to_f64()).cos()).to_f32()) for i in 0..WIN]
+    MelBank { window: move window, filters: slaney_filters { x => to_bf16(x) } }
+}
+
+/// `frames` rows of 128 values.
+pub fn MelBank.log_mel(b: MelBank, audio: [f32], frames: u64) -> Vec<f32> needs { Fft } fails { actas.Err } {
+    let edge = (N_FFT - WIN) / 2
+    let plan = Fft.open(N_FFT.to_i32(), 0)
+    if plan == 0 { fail actas.Err { msg: "no se pudo iniciar la FFT" } }
+    defer Fft.close(plan)
+    let x: Vec<f32> = Vec.filled(N_FFT, 0.0)
+    let power: Vec<f32> = Vec.filled(BINS, 0.0)
+    let out: Vec<f32> = Vec.with_capacity(frames * MELS)
+    for t in 0..frames {
+        for i in 0..WIN {
+            // The signal is padded with half a transform of zeros at each side.
+            let at = t * HOP + edge + i
+            let s: f32 = if at < HALF || at - HALF >= audio.len() { 0.0 }
+                else if at == HALF { audio[0] }
+                else { audio[at - HALF] - PREEMPH * audio[at - HALF - 1] }
+            x[edge + i] = s * b.window[i]
+        }
+        spectrum(plan, x, mut power)
+        for f in b.filters { out.push((f.apply(power) + LOG_GUARD).ln()) }
+    }
+    out
+}
+
+/// Kaldi log filterbank energies minus their mean over time; `frames` rows of 80 values.
+pub struct Fbank { priv window: Vec<f32>, priv filters: Vec<Filter> }
+
+priv fn kaldi_mel(hz: f32) -> f32 { 1127.0 * (1.0 + hz / 700.0).ln() }
+
+pub fn Fbank.new() -> Fbank {
+    let low = kaldi_mel(20.0)
+    let delta = (kaldi_mel(8000.0) - low) / (FBANK + 1).to_f32()
+    let filters: Vec<Filter> = []
+    for m in 0..FBANK {
+        let (left, center, right) = (low + m.to_f32() * delta, low + (m + 1).to_f32() * delta, low + (m + 2).to_f32() * delta)
+        let row: Vec<f32> = []
+        for k in 0..HALF {
+            let mel = kaldi_mel(31.25 * k.to_f32())
+            row.push(if mel <= left || mel >= right { 0.0 }
+                else if mel <= center { (mel - left) / (center - left) }
+                else { (right - mel) / (right - center) })
+        }
+        filters.push(trim_filter(row))
+    }
+    let window: Vec<f32> = [(0.5 - 0.5 * (TAU / (WIN - 1).to_f64() * i.to_f64()).cos()).pow(0.85).to_f32() for i in 0..WIN]
+    Fbank { window: move window, filters: move filters }
+}
+
+pub fn Fbank.compute(b: Fbank, audio: [f32]) -> Vec<f32> needs { Fft } fails { actas.Err } {
+    if audio.len() < WIN { return [] }
+    let frames = 1 + (audio.len() - WIN) / HOP
+    let plan = Fft.open(N_FFT.to_i32(), 0)
+    if plan == 0 { fail actas.Err { msg: "no se pudo iniciar la FFT" } }
+    defer Fft.close(plan)
+    let x: Vec<f32> = Vec.filled(N_FFT, 0.0)
+    let power: Vec<f32> = Vec.filled(BINS, 0.0)
+    let out: Vec<f32> = Vec.with_capacity(frames * FBANK)
+    for t in 0..frames {
+        let sum: f32 = 0.0
+        for i in 0..WIN {
+            x[i] = audio[t * HOP + i]
+            sum += x[i]
+        }
+        let mean = sum / WIN.to_f32()
+        for i in 0..WIN { x[i] -= mean }
+        for k in 0..WIN {
+            let i = WIN - 1 - k
+            x[i] = (x[i] - PREEMPH * x[if i > 0 { i - 1 } else { 0 }]) * b.window[i]
+        }
+        spectrum(plan, x, mut power)
+        for f in b.filters { out.push(std.f32.max(f.apply(power), std.f32.EPSILON).ln()) }
+    }
+    for m in 0..FBANK {
+        let sum: f32 = 0.0
+        for t in 0..frames { sum += out[t * FBANK + m] }
+        let mean = sum / frames.to_f32()
+        for t in 0..frames { out[t * FBANK + m] -= mean }
+    }
+    out
+}
+
+test "the spectrum of a tone peaks at its bin" {
+    let x: Vec<f32> = [(6.2831855 * 37.0 * i.to_f32() / 512.0).cos() for i in 0..N_FFT]
+    let p: Vec<f32> = Vec.filled(BINS, 0.0)
+    provide { Fft } {
+        let plan = Fft.open(N_FFT.to_i32(), 0)
+        assert plan != 0
+        defer Fft.close(plan)
+        spectrum(plan, x, mut p)
+    }
+    assert (p[37] - 65_536.0).abs() < 1.0
+    for k in 0..BINS { if k != 37 { assert p[k] < 0.01 } }
+}

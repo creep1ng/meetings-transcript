@@ -1,0 +1,135 @@
+/// The two threads next to the main one, which owns all the state. The worker transcribes; the
+/// helper does the chores that block. Both answer through a channel.
+namespace daemon
+
+/// Fixed locations, resolved once: threads cannot read the environment.
+pub struct Places { pub db: str, pub state_dir: str, pub bus: str }
+
+pub enum Work { Wake(actas.Config), Quit }
+
+pub enum Chore {
+    Observe(actas.Detection)
+    OpenScreen { remember: bool }
+    Finish { meeting_id: str, dir: str, tracks: Tracks }
+    Quit
+}
+
+pub enum Done {
+    Observed(Seen)
+    Screen { screen: Option<Screen>, error: str }
+    Finished { meeting_id: str, error: Option<str> }
+    /// What the worker is doing, and how many meetings wait.
+    Job { job: Option<actas.JobStatus>, queued: u64 }
+    Library(str)
+}
+
+/// Where a thread leaves its answers.
+pub linear struct Outbox { sink: std.sync.Sink<Done>, waker: std.sys.Waker }
+
+pub fn Outbox.release(move o: Outbox) {
+    let Outbox { sink, waker } = move o
+    sink.release()
+    waker.release()
+}
+
+priv fn Outbox.post(o: Outbox, move d: Done) {
+    let _ = o.sink.try_send(move d)
+    o.waker.wake()
+}
+
+pub fn run_chores(p: Places, inbox: std.sync.Channel<Chore>, move out: Outbox) needs { Gst, actas.Socket, std.sys.Fs, std.sys.Clock, std.sys.Process, std.Log } {
+    defer out.release()
+    loop {
+        let chore = try { inbox.recv()? } catch { std.sync.ChannelClosed => return }
+        match move chore {
+            .Observe(c) => out.post(.Observed(observe_system(c)))
+            .OpenScreen { remember } => out.post(try { Done.Screen { screen: .Some(open_screen(p.bus, remember, p.state_dir)?), error: "" } } catch {
+                actas.Err { msg } => Done.Screen { screen: .None, error: msg }
+            })
+            .Finish { meeting_id, dir, tracks } => {
+                let error: Option<str> = try { tracks.finish(dir)?; .None } catch { actas.Err { msg } => .Some(msg) }
+                out.post(.Finished { meeting_id, error })
+            }
+            .Quit => return
+        }
+    }
+}
+
+layer Working = { actas.Sqlite, std.sys.SystemStdio, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess }
+
+/// Picks the oldest queued meeting, keeps the models loaded while there is work and frees the VRAM
+/// after `unload_after_secs` idle.
+pub fn run_worker(p: Places, inbox: std.sync.Channel<Work>, move out: Outbox) needs { Working, std.Log } {
+    defer out.release()
+    let db = try { actas.open_db(p.db)? } catch {
+        actas.Err { msg } => {
+            std.Log.error("el trabajador no pudo abrir la base de datos: $msg")
+            return
+        }
+    }
+    defer db.close()
+    let worker: Option<std.sys.IoChild> = .None
+    defer close_engine(move worker)
+    let last_job = std.time.Timer.start()
+    let config: Option<actas.Config> = .None
+    loop {
+        let wait = if worker.is_some() && config is .Some(c) {
+            let seconds = c.transcription.unload_after_secs
+            let elapsed = last_job.elapsed_ms() / 1000
+            if elapsed >= seconds { 0 } else { std.num.min(seconds - elapsed, 15) }
+        } else { 15 }
+        match inbox.recv_timeout(wait * 1_000_000_000) {
+            .Ok(.Wake(c)) => config = .Some(c)
+            .Ok(.Quit) => return
+            .Err(.Closed) => return
+            .Err(.Timeout) => {}
+        }
+        let c = if config is .Some(c) { c.clone() } else { continue }
+        while engine.missing_models(c.transcription).len() == 0 && next(db) is .Some(m) {
+            try { transcribe(db, mut worker, c, m, out)? } catch {
+                actas.Err { msg } => {
+                    std.Log.error("falló la transcripción de «${m.title}»: $msg")
+                    try { db.set_status(m.id, .Failed, .Some(msg))? } catch {
+                        actas.Err { msg: error } => { std.Log.error("no pude guardar el fallo: $error"); break }
+                    }
+                }
+            }
+            out.post(.Library(m.id.clone()))
+            last_job = std.time.Timer.start()
+            if inbox.try_recv() is .Ok(w) {
+                if w is .Wake(new) { c = new.clone() } else { return }
+            }
+        }
+        config = .Some(c.clone())
+        out.post(.Job { job: .None, queued: waiting(db) })
+        if worker.is_some() && last_job.elapsed_ms() / 1000 >= c.transcription.unload_after_secs {
+            std.Log.info("libero los modelos tras ${c.transcription.unload_after_secs} s sin trabajo")
+            close_engine(worker.take())
+        }
+    }
+}
+
+priv fn next(db: actas.Db) -> Option<actas.Meeting> needs { actas.Sqlite } { try { db.next_queued()? } catch { actas.Err { .. } => .None } }
+
+pub fn waiting(db: actas.Db) -> u64 needs { actas.Sqlite } { try { db.count_queued()? } catch { actas.Err { .. } => 0 } }
+
+priv fn report(db: actas.Db, m: actas.Meeting, progress: f32, stage: str, out: Outbox) needs { actas.Sqlite, std.Log } {
+    try { db.set_progress(m.id, progress, stage)? } catch { actas.Err { msg } => std.Log.warn("no pude guardar el progreso: $msg") }
+    out.post(.Job { job: .Some(actas.JobStatus { meeting_id: m.id.clone(), title: m.title.clone(), progress, stage: stage.clone() }), queued: waiting(db) })
+}
+
+priv fn transcribe(db: actas.Db, mut worker: Option<std.sys.IoChild>, c: actas.Config, m: actas.Meeting, out: Outbox) needs { Working, std.Log } fails { actas.Err } {
+    let started = std.time.Timer.start()
+    db.set_status(m.id, .Transcribing, .None)?
+    out.post(.Library(m.id.clone()))
+    if !worker.is_some() { report(db, m, 0.0, "Cargando modelos", out) }
+    let job = engine.Job { mic_wav: m.mic_wav(), system_wav: m.system_wav(), voices: db.voice_prints()?, threshold: c.voices.threshold }
+    let task = Input { parent: std.sys.Process.pid(), config: c.transcription.clone(), job: move job }
+    let transcript = request_engine(mut worker, task, { p, stage =>
+        report(db, m, p, stage, out)
+        out.post(.Library(m.id.clone()))
+    })?
+    db.store_transcript(m.id, transcript)?
+    actas.write_transcript_md(db, m.id)?
+    std.Log.info("«${m.title}» transcrita en ${started.elapsed_ms() / 1000} s (${actas.fmt_ms(m.duration_ms)} de audio)")
+}

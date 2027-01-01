@@ -1,0 +1,79 @@
+/// The 16 kHz mono WAV tracks written by the recorder.
+namespace engine
+
+pub const RATE: u64 = 16_000
+
+pub fn ms_to_sample(ms: i64) -> u64 { std.num.max(ms, 0).to_u64() * RATE / 1000 }
+pub fn sample_to_ms(sample: u64) -> i64 { (sample * 1000 / RATE).to_i64() }
+
+priv fn u16_at(b: [u8], i: u64) -> u64 { b[i].to_u64() | (b[i + 1].to_u64() << 8) }
+priv fn u32_at(b: [u8], i: u64) -> u64 { u16_at(b, i) | (u16_at(b, i + 2) << 16) }
+
+priv struct Wav { channels: u64, rate: u64, bits: u64, data: u64, len: u64 }
+
+/// The header of a WAV. A `data` size that was never finalised (a crash while recording) reads as
+/// the rest of the file.
+priv fn parse_wav(b: [u8]) -> Option<Wav> {
+    if b.len() < 12 || b[0..4] != b"RIFF" || b[8..12] != b"WAVE" { return .None }
+    let w = Wav { channels: 1, rate: RATE, bits: 16, data: 0, len: 0 }
+    let at: u64 = 12
+    while at + 8 <= b.len() {
+        let size = u32_at(b, at + 4)
+        let body = at + 8
+        if b[at..at + 4] == b"fmt " && body + 16 <= b.len() {
+            w.channels = std.num.max(u16_at(b, body + 2), 1)
+            w.rate = u32_at(b, body + 4)
+            w.bits = u16_at(b, body + 14)
+        }
+        if b[at..at + 4] == b"data" {
+            let left = b.len() - body
+            w.data = body
+            w.len = if size == 0 { left } else { std.num.min(size, left) }
+            return .Some(w)
+        }
+        at = body + size + size % 2
+    }
+    .None
+}
+
+/// Reads a WAV as mono samples between -1 and 1.
+pub fn read_wav(path: str) -> Vec<f32> needs { std.sys.Fs } fails { actas.Err } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail actas.Err { msg: "leyendo $path: $kind" }
+    }
+    let b: [u8] = bytes
+    let .Some(w) = parse_wav(b) else { fail actas.Err { msg: "leyendo $path: no es un WAV válido" } }
+    if w.rate != RATE { fail actas.Err { msg: "se esperaba audio a $RATE Hz y llegó a ${w.rate} Hz" } }
+    let wide = w.bits == 32
+    let frame = w.channels * (if wide { 4 } else { 2 })
+    let n = w.len / frame
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let sum: f32 = 0.0
+        for c in 0..w.channels {
+            let at = w.data + i * frame
+            sum += if wide { std.f32.from_bits(u32_at(b, at + c * 4).to_u32()) } else { u16_at(b, at + c * 2).to_i16().to_f32() / 32768.0 }
+        }
+        out.push(if w.channels == 1 { sum } else { sum / w.channels.to_f32() })
+    }
+    out
+}
+
+pub fn write_wav(path: str, samples: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = (samples.len() * 2).to_u32()
+    let out: Vec<u8> = Vec.with_capacity(44 + samples.len() * 2)
+    out.push_str("RIFF")
+    out.push_u32_le(36 + size)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(RATE.to_u32())
+    out.push_u32_le(RATE.to_u32() * 2)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    for s in samples { out.push_u16_le((std.f32.clamp(s, -1.0, 1.0) * 32767.0).to_i16().to_u16()) }
+    std.sys.Fs.write(path, out)?
+}

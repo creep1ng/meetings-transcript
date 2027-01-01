@@ -1,0 +1,20 @@
+/// `actas`: the main window, the recording panel and the command line.
+Package {
+    name: "app"
+    caps: [.Env, .Fs, .Clock, .Net, .Stdio, .Process]
+    deps: [
+        Dep { name: "actas", source: .Path { path: "../core" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio], allow_ffi: true },
+        Dep { name: "commands", source: .Path { path: "../commands" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio, .Process] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["actas_*", "blood_linux_stage_layer"]
+        linux: Link {
+            c_sources: ["c/glass.c", "c/player.c"]
+            c_flags: ["-std=c23", "-O2", "-I/usr/include/gstreamer-1.0", "-I/usr/include/glib-2.0", "-I/usr/lib/glib-2.0/include"]
+            libs: ["gstreamer-1.0", "gobject-2.0", "glib-2.0", "cairo", "pixman-1"]
+        }
+    } }
+}

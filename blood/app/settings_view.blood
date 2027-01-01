@@ -1,0 +1,137 @@
+/// How the settings page looks.
+namespace app
+
+priv fn section(mut v: ui.View<Msg>, title: str, p: Palette) {
+    v.col(title, ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+        text(mut v, "title", title, p.fg, 14.0, ui.FACE_SEMIBOLD)
+        line(mut v, "rule", p)
+    }
+}
+
+/// A setting: its name and a hint on the left, the control on the right.
+priv fn item(mut v: ui.View<Msg>, name: str, hint: str, p: Palette, control: |mut ui.View<Msg>| -> ()) {
+    v.row(name, ui.Box { gap: 16.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+        v.col("name", ui.Box { w: .Fixed(230.0), gap: 1.0 }) { mut v =>
+            para(mut v, "name", name, p.fg)
+            if !hint.is_empty() { para(mut v, "hint", hint, p.muted, 12.0) }
+        }
+        v.col("control", ui.Box { gap: 4.0 }) { mut v => control(mut v) }
+    }
+}
+
+priv fn choice(mut v: ui.View<Msg>, s: Settings, c: Choice, w: f32, p: Palette) {
+    let (labels, chosen) = s.options(c)
+    v.col("choice", ui.Box { w: .Fixed(w), gap: 4.0 }) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 5.0), radius: 6.0, bg: .Some(p.card), hover_bg: .Some(p.raised), pressed_bg: .Some(p.raised), color: .Some(p.fg) })
+        v.button_box("open", "${labels[chosen]}  ▾", .Fill, .Fixed(BUTTON_H), st, .Set(.Menu(c)))
+        v.cursor(.Pointer)
+        if s.menu == .Some(c) {
+            let list = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(p.border), bg: .Some(p.card), pad: ui.Insets.all(4.0) })
+            v.col("list", ui.Box { gap: 2.0, style: list }) { mut v =>
+                for i in 0..labels.len() {
+                    let st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(8.0, 4.0), radius: 4.0, bg: .Some(if i == chosen { p.accent } else { ui.Color.clear() }), hover_bg: .Some(p.raised), pressed_bg: .Some(p.raised), color: .Some(p.fg) })
+                    v.button_box("option $i", labels[i], .Fill, .Fixed(26.0), st, .Set(.Choose { choice: c, index: i }))
+                    v.cursor(.Pointer)
+                }
+            }
+        }
+    }
+}
+
+priv fn entry(mut v: ui.View<Msg>, a: App, t: Text, name: str) { field(mut v, "field", name, a.settings.text(t), a.p, { move s => .Set(.Write { text: t, value: s }) }) }
+
+priv fn card(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId { v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(p.border), pad: ui.Insets.xy(8.0, 3.0) }) }
+
+priv fn removable(mut v: ui.View<Msg>, items: [str], none: str, names: Names, p: Palette) {
+    if items.len == 0 { return text(mut v, "none", none, p.muted) }
+    for i in 0..items.len {
+        let st = card(mut v, p)
+        v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: st }) { mut v =>
+            para(mut v, "text", items[i], p.fg)
+            icon_button(mut v, "drop", .Close, "Quitar", p, .Set(.Drop { names, index: i }))
+        }
+    }
+}
+
+priv fn draw_voices(a: App, mut v: ui.View<Msg>) {
+    let p = a.p
+    if a.settings.voices.is_empty() { return para(mut v, "none", "Ninguna. En una reunión: pestaña «Hablantes» → «Guardar voz».", p.muted) }
+    for x in a.settings.voices {
+        let st = card(mut v, p)
+        v.row_ix(x.id.to_u64(), ui.Box { gap: 8.0, align: .Center, style: st }) { mut v =>
+            para(mut v, "name", x.name, p.fg)
+            text(mut v, "facts", "${x.meetings} reunión(es) · ${x.samples} muestra(s)", p.muted, 12.0)
+            button(mut v, "rename", "Renombrar", .Ghost, p, .Open(.RenameVoice(x.id)))
+            button(mut v, "delete", "Borrar", .Ghost, p, .Open(.DeleteVoice { id: x.id, name: x.name.clone() }))
+        }
+    }
+}
+
+priv fn draw_models(a: App, mut v: ui.View<Msg>) {
+    let p = a.p
+    let s = a.settings
+    for (name, ok) in s.models { text(mut v, name, "${if ok { "✓" } else { "✗" }} $name", if ok { p.ok } else { p.warning }, 12.0, ui.FACE_MONO) }
+    if s.download is .Some((name, part)) {
+        text(mut v, "progress", "$name · ${commands.percent(part)}", p.muted, 12.0)
+        meter(mut v, "bar", part, 400.0, p.primary, p)
+    } else if s.models.any({ m => !m.1 }) {
+        if !s.download_error.is_empty() { para(mut v, "error", "Error: ${s.download_error}", p.danger, 12.0) }
+        button(mut v, "download", "Descargar modelos (≈3 GB)", .Primary, p, .Open(.Download(a.settings.missing)))
+    }
+}
+
+priv fn flip(mut v: ui.View<Msg>, a: App, name: str, f: Flag) { switch(mut v, "switch", name, a.settings.flag(f), a.p, .Set(.Flip(f))) }
+
+pub fn draw_settings(a: App, mut v: ui.View<Msg>) {
+    let p = a.p
+    let s = a.settings
+    v.col("settings", ui.Box.fill()) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(24.0, 12.0) }) { mut v =>
+            text(mut v, "title", "Ajustes", p.fg, 20.0, ui.FACE_SEMIBOLD)
+            gap(mut v, "gap")
+            if s.dirty { text(mut v, "dirty", "Cambios sin guardar", p.warning) }
+            button(mut v, "save", "Guardar", .Primary, p, .Save, s.dirty)
+        }
+        line(mut v, "rule", p)
+        v.scroll("form", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 24.0 } }) { mut v =>
+            v.col("items", ui.Box { max_w: 820.0, gap: 4.0 }) { mut v =>
+                section(mut v, "Detección de llamadas", p)
+                item(mut v, "Uso del micrófono (PipeWire)", "Una app de la lista abre el micrófono durante 5 s.", p, { mut v => flip(mut v, a, "Uso del micrófono", .PipewireMic) })
+                item(mut v, "Título de ventana (Hyprland)", "«Meet – …», «… | Microsoft Teams», «Zoom Meeting». Da nombre a la grabación.", p, { mut v => flip(mut v, a, "Título de ventana", .WindowTitle) })
+                item(mut v, "Al detectar una llamada", "", p, { mut v => choice(mut v, s, .OnDetect, 260.0, p) })
+                item(mut v, "Apps vigiladas", "Separadas por comas; se comparan con el nombre del proceso.", p, { mut v => entry(mut v, a, .Apps, "brave, zoom…") })
+                item(mut v, "Grabar siempre estos títulos", "", p, { mut v => removable(mut v, s.cfg.detection.auto_record_titles, "Ninguno.", .AutoRecord, p) })
+                item(mut v, "No sugerir con estas apps", "", p, { mut v => removable(mut v, s.cfg.detection.muted_apps, "Ninguna.", .Muted, p) })
+
+                section(mut v, "Captura", p)
+                item(mut v, "Codificador de vídeo", "Automático prueba NVENC, después VA-API y por último software. Cámbialo si un reproductor no abre las grabaciones.", p, { mut v => choice(mut v, s, .Encoder, 320.0, p) })
+                item(mut v, "Fotogramas por segundo", "", p, { mut v => choice(mut v, s, .Fps, 160.0, p) })
+                item(mut v, "Recordar la ventana elegida", "El portal no vuelve a preguntar qué capturar.", p, { mut v =>
+                    v.row("both", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                        flip(mut v, a, "Recordar la ventana elegida", .RememberSource)
+                        button(mut v, "forget", "Elegir otra ventana", .Plain, p, .Set(.Forget))
+                    }
+                })
+                item(mut v, "Micrófono", "Nombre de la fuente de PulseAudio/PipeWire; vacío = la predeterminada. Pista «Yo».", p, { mut v => entry(mut v, a, .Mic, "Predeterminado") })
+                item(mut v, "Audio del sistema", "Vacío = monitor de la salida predeterminada. Pista «los demás».", p, { mut v => entry(mut v, a, .Monitor, "Predeterminado") })
+
+                section(mut v, "Transcripción", p)
+                item(mut v, "Modelo", "Parakeet TDT 0.6B v3 + Sortformer (hasta 8 voces) + CAM++ para huellas de voz.", p, { mut v => draw_models(a, mut v) })
+                item(mut v, "Dispositivo", "Si CUDA falla, se usa la CPU automáticamente.", p, { mut v => choice(mut v, s, .Device, 200.0, p) })
+
+                section(mut v, "Voces guardadas", p)
+                item(mut v, "Voces", "Solo en este equipo.", p, { mut v => draw_voices(a, mut v) })
+                item(mut v, "Umbral de reconocimiento", "Más alto = menos falsos positivos; por debajo, el hablante queda como desconocido.", p, { mut v => choice(mut v, s, .Threshold, 160.0, p) })
+
+                section(mut v, "Resumen → Notion (Codex)", p)
+                para(mut v, "leaves", "La transcripción sale del equipo hacia Codex/OpenAI y Notion. Solo cuando pulses el botón.", p.warning)
+                item(mut v, "Terminal", "Programa y argumentos.", p, { mut v => entry(mut v, a, .Terminal, "kitty") })
+                item(mut v, "Orden de Codex", "", p, { mut v => entry(mut v, a, .Codex, "codex") })
+                item(mut v, "Primer mensaje", "{title} y {transcript} se sustituyen. El destino en Notion se decide en el chat.", p, { mut v => entry(mut v, a, .Prompt, "") })
+
+                section(mut v, "Almacenamiento", p)
+                item(mut v, "Carpeta de grabaciones", "", p, { mut v => entry(mut v, a, .Recordings, "") })
+            }
+        }
+    }
+}

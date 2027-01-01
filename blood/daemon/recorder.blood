@@ -1,0 +1,224 @@
+/// Capture with GStreamer. Two pipelines share one clock and base time, so their timestamps line up:
+///
+/// * audio: the mic and the monitor of the default sink, each written as a 16 kHz WAV for the
+///   engine and as an Opus track in `audio.mka`;
+/// * video (optional): the portal's PipeWire stream, through a hardware encoder, in `video.mkv`.
+///
+/// Keeping them apart means that a closed window or a portal failure stops the video only. When the
+/// recording ends, ffmpeg joins both in `recording.mkv`.
+namespace daemon
+
+pub shareable extern service Gst {
+    fn init() -> bool = "actas_gst_init"
+    fn has(@ptr element: [u8]) -> bool = "actas_gst_has"
+    fn now() -> u64 = "actas_gst_now"
+    fn build(@ptr desc: [u8], base: u64, mut err: [u8], mut err_len: u64) -> u64 = "actas_gst_build"
+    fn play(p: u64, playing: bool) -> bool = "actas_gst_play"
+    fn finish(p: u64) = "actas_gst_finish"
+    fn free(p: u64) = "actas_gst_free"
+    fn running_ms(p: u64) -> i64 = "actas_gst_running_ms"
+    fn poll(p: u64, timeout_ms: u32, mut mic: f64, mut system: f64, mut err: [u8], mut err_len: u64) -> i32 = "actas_gst_poll"
+}
+
+/// What the portal lets us capture: a PipeWire connection, and the D-Bus one that keeps the session.
+pub struct Screen { pub fd: i32, pub node: u64, pub label: str, pub session: i32 = -1 }
+
+@derive(Eq)
+pub enum Fate { Fine, VideoLost(str), AudioFailed(str) }
+
+/// The pipelines of a recording; plain data, so that another thread can finish them.
+@derive(Copy)
+pub struct Tracks { audio: u64, video: u64 = 0, screen: i32 = -1, session: i32 = -1 }
+
+pub struct Recorder {
+    pub dir: str
+    pub tracks: Tracks
+    pub encoder: Option<str> = .None
+    pub source: Option<str> = .None
+    pub paused: bool = false
+    /// Peak levels, 0..1.
+    pub mic: f32 = 0.0
+    pub system: f32 = 0.0
+}
+
+const NVH264: (str, str, str) = ("nvh264enc", "nvh264enc bitrate=2500 gop-size=60 ! h264parse", "NVENC H.264")
+const VAH264: (str, str, str) = ("vah264enc", "vah264enc bitrate=2500 ! h264parse", "VA-API H.264")
+const X264: (str, str, str) = ("x264enc", "x264enc tune=zerolatency speed-preset=veryfast bitrate=2500 key-int-max=60 ! h264parse", "x264 (software)")
+
+/// Pipeline fragment and label of the configured encoder. When it is `Auto`, or is missing, the
+/// first available of NVENC, VA-API and x264.
+pub fn pick_encoder(choice: actas.VideoEncoder) -> Option<(str, str)> needs { Gst, std.Log } {
+    let first: Vec<(str, str, str)> = match choice {
+        .NvencH264 => [NVH264]
+        .NvencH265 => [("nvh265enc", "nvh265enc bitrate=2500 gop-size=60 ! h265parse", "NVENC H.265")]
+        .NvencAv1 => [("nvav1enc", "nvav1enc bitrate=2500 gop-size=60 ! av1parse", "NVENC AV1")]
+        .VaapiH264 => [VAH264]
+        .X264 => [X264]
+        .Auto => []
+    }
+    let wanted = first.len()
+    if choice != .X264 { for e in [NVH264, VAH264, X264] { first.push(e.clone()) } }
+    for i in 0..first.len() {
+        if Gst.has("${first[i].0}\0") {
+            if i >= wanted && wanted > 0 { std.Log.warn("el codificador ${choice.label()} no está disponible; uso ${first[i].2}") }
+            return .Some((first[i].1.clone(), first[i].2.clone()))
+        }
+    }
+    .None
+}
+
+priv fn quote(path: str) -> str { "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// One capture branch. PipeWire suspends an idle sink and its monitor then delivers nothing;
+/// `audiorate` turns those gaps, visible in the timestamps, into silence, so that `mic.wav` and
+/// `system.wav` stay aligned sample by sample.
+priv fn audio_branch(name: str, device: str, client: str, dir: str) -> str {
+    let source = if device.is_empty() { "" } else { "device=\"$device\" " }
+    let queue = "queue max-size-time=3000000000"
+    "pulsesrc ${source}client-name=\"$client\" do-timestamp=true provide-clock=false ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=1 ! level name=${name}level interval=33000000 post-messages=true ! tee name=${name}tee ${name}tee. ! $queue ! opusenc bitrate=64000 ! amux. ${name}tee. ! $queue ! audioresample ! audio/x-raw,format=S16LE,rate=16000,channels=1 ! audiorate skip-to-first=false ! wavenc ! filesink location=${quote("$dir/$name.wav")}"
+}
+
+priv fn audio_pipeline(dir: str, c: actas.Capture) -> str {
+    let monitor = if c.monitor_device.is_empty() { "@DEFAULT_MONITOR@" } else { c.monitor_device.clone() }
+    "matroskamux name=amux ! filesink location=${quote("$dir/audio.mka")} ${audio_branch("mic", c.mic_device, "Actas · micrófono", dir)} ${audio_branch("system", monitor, "Actas · sistema", dir)}"
+}
+
+priv fn video_pipeline(dir: str, s: Screen, fps: u32, encoder: str) -> str {
+    "pipewiresrc fd=${s.fd} path=${s.node} do-timestamp=true keepalive-time=1000 always-copy=true ! videoconvert ! videorate ! video/x-raw,framerate=$fps/1 ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000 ! $encoder ! queue ! matroskamux ! filesink location=${quote("$dir/video.mkv")}"
+}
+
+priv fn build(desc: str, base: u64) -> u64 needs { Gst } fails { actas.Err } {
+    let err: [u8; 512] = [0; 512]
+    let n: u64 = 0
+    let p = Gst.build("$desc\0", base, mut err, mut n)
+    if p == 0 { fail actas.Err { msg: "pipeline inválido: ${std.text.from_utf8_lossy(err[..n])}" } }
+    p
+}
+
+priv fn launch(desc: str, base: u64, what: str) -> u64 needs { Gst } fails { actas.Err } {
+    let p = build(desc, base)?
+    if Gst.play(p, true) { return p }
+    let (a, b, n) = (0.0f64, 0.0f64, 0u64)
+    let err: [u8; 512] = [0; 512]
+    let _ = Gst.poll(p, 0, mut a, mut b, mut err, mut n)
+    Gst.free(p)
+    fail actas.Err { msg: "arrancando la captura de $what: ${std.text.from_utf8_lossy(err[..n])}" }
+}
+
+/// Starts capturing into `dir`, which must exist. A video that cannot start is reported in the
+/// second value and leaves an audio recording.
+pub fn Recorder.start(dir: str, c: actas.Capture, screen: Option<Screen>) -> (Recorder, Option<str>) needs { Gst, actas.Socket, std.Log } fails { actas.Err } {
+    let base = Gst.now()
+    let r = Recorder { dir: dir.clone(), tracks: Tracks { audio: launch(audio_pipeline(dir, c), base, "audio")? } }
+    let .Some(s) = screen else { return (r, .None) }
+    r.tracks.screen = s.fd
+    r.tracks.session = s.session
+    let problem: Option<str> = try {
+        let .Some((encoder, label)) = pick_encoder(c.encoder) else { fail actas.Err { msg: "no hay ningún codificador de vídeo disponible" } }
+        r.tracks.video = launch(video_pipeline(dir, s, std.num.clamp(c.fps, 1, 60), encoder), base, "vídeo")?
+        r.encoder = .Some(label)
+        r.source = .Some(s.label.clone())
+        .None
+    } catch {
+        actas.Err { msg } => {
+            r.drop_video()
+            .Some(msg)
+        }
+    }
+    (r, problem)
+}
+
+pub fn Recorder.has_video(r: Recorder) -> bool { r.tracks.video != 0 }
+
+priv fn Tracks.close_screen(t: Tracks) needs { actas.Socket } {
+    for fd in [t.screen, t.session] { if fd >= 0 { actas.Socket.close(fd) } }
+}
+
+/// Stops the video, keeping the audio running.
+pub fn Recorder.drop_video(mut r: Recorder) needs { Gst, actas.Socket } {
+    if r.tracks.video != 0 { Gst.free(r.tracks.video) }
+    r.tracks.close_screen()
+    r.tracks = Tracks { audio: r.tracks.audio }
+    r.encoder = .None
+    r.source = .None
+}
+
+/// Gives up a recording that could not be registered.
+pub fn Recorder.discard(mut r: Recorder) needs { Gst, actas.Socket } {
+    r.drop_video()
+    Gst.free(r.tracks.audio)
+}
+
+priv fn level(db: f64) -> f32 { std.f64.clamp((10.0f64).pow(db / 20.0), 0.0, 1.0).to_f32() }
+
+/// Reads what the pipelines reported since the last call: the loudest level and failures.
+pub fn Recorder.poll(mut r: Recorder) -> Fate needs { Gst } {
+    let (mic, system, n) = (std.f64.NAN, std.f64.NAN, 0u64)
+    let err: [u8; 512] = [0; 512]
+    if Gst.poll(r.tracks.audio, 0, mut mic, mut system, mut err, mut n) == 2 { return .AudioFailed(std.text.from_utf8_lossy(err[..n])) }
+    if !mic.is_nan() && !r.paused { r.mic = level(mic) }
+    if !system.is_nan() && !r.paused { r.system = level(system) }
+    if r.has_video() && Gst.poll(r.tracks.video, 0, mut mic, mut system, mut err, mut n) == 2 { return .VideoLost(std.text.from_utf8_lossy(err[..n])) }
+    .Fine
+}
+
+pub fn Recorder.elapsed_ms(r: Recorder) -> i64 needs { Gst } { Gst.running_ms(r.tracks.audio) }
+
+pub fn Recorder.set_paused(mut r: Recorder, paused: bool) needs { Gst } fails { actas.Err } {
+    if !Gst.play(r.tracks.audio, !paused) || (r.has_video() && !Gst.play(r.tracks.video, !paused)) {
+        fail actas.Err { msg: "no se pudo cambiar el estado de la captura" }
+    }
+    r.paused = paused
+    if paused {
+        r.mic = 0.0
+        r.system = 0.0
+    }
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 } }
+
+pub fn Recorder.bytes_written(r: Recorder) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    for f in ["mic.wav", "system.wav", "audio.mka", "video.mkv"] { total += size_of("${r.dir}/$f") }
+    total
+}
+
+/// Ends the streams, waits for the files to be closed and joins them in `recording.mkv`. Takes up
+/// to ten seconds per track.
+pub fn Tracks.finish(t: Tracks, dir: str) needs { Gst, actas.Socket, std.sys.Fs, std.sys.Process, std.Log } fails { actas.Err } {
+    let all: Vec<u64> = if t.video != 0 { [t.video, t.audio] } else { [t.audio] }
+    // A paused pipeline would never reach the end.
+    for p in all {
+        let _ = Gst.play(p, true)
+        Gst.finish(p)
+    }
+    for p in all {
+        let (a, b, n) = (0.0f64, 0.0f64, 0u64)
+        let err: [u8; 512] = [0; 512]
+        if Gst.poll(p, 10_000, mut a, mut b, mut err, mut n) == 0 { std.Log.warn("la captura no terminó a tiempo; la corto") }
+        Gst.free(p)
+    }
+    t.close_screen()
+    try { join_files(dir)? } catch {
+        std.sys.IoError { path, kind } => fail actas.Err { msg: "$path: $kind" }
+        _ => ?
+    }
+}
+
+/// `video.mkv` and `audio.mka` into `recording.mkv`, without encoding again.
+priv fn join_files(dir: str) needs { std.sys.Fs, std.sys.Process, std.Log } fails { actas.Err, std.sys.IoError } {
+    let (video, audio, out) = ("$dir/video.mkv", "$dir/audio.mka", "$dir/recording.mkv")
+    let (has_video, has_audio) = (size_of(video) > 1024, size_of(audio) > 1024)
+    if !has_video && !has_audio { fail actas.Err { msg: "la grabación no tiene datos" } }
+    if !has_video {
+        std.sys.Fs.remove_tree(video)?
+        return std.sys.Fs.rename(audio, out)?
+    }
+    if !has_audio { return std.sys.Fs.rename(video, out)? }
+    let cmd = std.sys.command("ffmpeg")
+    for a in ["-hide_banner", "-loglevel", "error", "-y", "-i", video.clone(), "-i", audio.clone(), "-map", "0:v", "-map", "1:a", "-c", "copy", out] { std.sys.arg(mut cmd, a) }
+    if std.sys.Process.run_status(cmd)?.status == .Code(0) {
+        std.sys.Fs.remove(video)?
+        std.sys.Fs.remove(audio)?
+    } else { std.Log.warn("no pude unir vídeo y audio; dejo los dos ficheros") }
+}

@@ -1,0 +1,80 @@
+/// Voice embeddings: storage format and matching.
+namespace actas
+
+/// Little-endian f32 bytes.
+pub fn to_blob(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v { out.push_u32_le(x.to_bits()) }
+    out
+}
+
+pub fn from_blob(b: [u8]) -> Vec<f32> {
+    let r = std.bytes.Reader.new(b)
+    let out: Vec<f32> = []
+    while r.u32_le() is .Some(w) { out.push(std.f32.from_bits(w)) }
+    out
+}
+
+pub fn normalized(v: [f32]) -> Vec<f32> {
+    let sum: f32 = 0.0
+    for x in v { sum += x * x }
+    let norm = sum.sqrt()
+    if norm <= 0.00000011920929 { return v.to_vec() }
+    [x / norm for x in v]
+}
+
+pub fn cosine(a: [f32], b: [f32]) -> f32 {
+    if a.len() != b.len() || a.len() == 0 { return 0.0 }
+    let x = normalized(a)
+    let y = normalized(b)
+    let sum: f32 = 0.0
+    for i in 0..x.len() { sum += x[i] * y[i] }
+    sum
+}
+
+/// Running mean of `n` normalized samples plus one more, renormalized.
+pub fn merge(old: [f32], n: i64, sample: [f32]) -> Vec<f32> {
+    if old.len() != sample.len() { return normalized(sample) }
+    let k = std.num.max(n, 1).to_f32()
+    let s = normalized(sample)
+    normalized([(old[i] * k + s[i]) / (k + 1.0) for i in 0..old.len()])
+}
+
+@derive(std.Json)
+pub struct VoicePrint { pub id: i64, pub name: str, pub embedding: Vec<f32> }
+
+/// Index and similarity of the best voice at or above `threshold`.
+pub fn best_match(emb: [f32], voices: [VoicePrint], threshold: f32) -> Option<(u64, f32)> {
+    let best: Option<(u64, f32)> = .None
+    for i in 0..voices.len() {
+        let s = cosine(emb, voices[i].embedding)
+        let beaten = match best { .Some((_, b)) => s < b, .None => false }
+        if s >= threshold && !beaten { best = .Some((i, s)) }
+    }
+    best
+}
+
+test "blob round trip" {
+    let v: Vec<f32> = [0.5, -1.25, 3.0]
+    assert from_blob(to_blob(v)) == v
+}
+
+test "matching picks the closest voice above the threshold" {
+    let voices: Vec<VoicePrint> = [
+        VoicePrint { id: 1, name: "Laura", embedding: [1.0, 0.0] },
+        VoicePrint { id: 2, name: "Marcos", embedding: [0.0, 1.0] },
+    ]
+    let near: [f32; 2] = [0.9, 0.1]
+    let between: [f32; 2] = [0.7, 0.7]
+    let assert .Some((i, _)) = best_match(near, voices, 0.75)
+    assert voices[i].name == "Laura"
+    assert best_match(between, voices, 0.75) is .None
+}
+
+test "merge moves towards the new sample" {
+    let a: [f32; 2] = [1.0, 0.0]
+    let b: [f32; 2] = [0.0, 1.0]
+    let m = merge(a, 1, b)
+    assert (m[0] - m[1]).abs() < 0.000001
+    assert (m[0] * m[0] + m[1] * m[1] - 1.0).abs() < 0.00001
+}

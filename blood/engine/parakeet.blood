@@ -1,0 +1,177 @@
+/// Parakeet TDT 0.6B v3: greedy decoding with word times.
+namespace engine
+
+const MAX_TOKENS_PER_FRAME: u64 = 10
+const STATE: [i64; 3] = [2, 1, 640]
+const STATE_LEN: u64 = 1280
+
+/// A word with absolute times (ms) and an optional speaker index.
+@derive(Eq)
+pub struct Word { pub text: str, pub start_ms: i64, pub end_ms: i64, pub speaker: Option<u64> = .None }
+
+pub struct Parakeet { encoder: Model, joint: Model, vocab: Vec<str>, bank: MelBank }
+
+priv struct Token { id: u64, frame: u64, len: u64 }
+
+pub fn Parakeet.load(dir: str, cuda: bool) -> Parakeet needs { Ort, std.sys.Fs } fails { actas.Err } {
+    let vocab = parse_vocab(actas.read_file("$dir/vocab.txt")?)
+    if vocab.len() == 0 { fail actas.Err { msg: "$dir/vocab.txt está vacío" } }
+    let encoder = Model.load("$dir/encoder-model.onnx", cuda, .Encoder)?
+    errdefer encoder.free()
+    Parakeet { encoder, joint: Model.load("$dir/decoder_joint-model.onnx", cuda, .Decoder)?, vocab: move vocab, bank: MelBank.parakeet() }
+}
+
+pub fn Parakeet.free(p: Parakeet) needs { Ort } {
+    p.encoder.free()
+    p.joint.free()
+}
+
+/// Lines of `token id`.
+priv fn parse_vocab(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let cut = line.find(" ") ?? continue
+        let id = std.num.parse_u64(line[cut + 1..].trim()) ?? continue
+        while out.len() <= id { out.push("") }
+        out[id] = line[..cut].clone()
+    }
+    out
+}
+
+/// Words of a clip, with times from its start.
+pub fn Parakeet.transcribe(p: Parakeet, audio: [f32]) -> Vec<Word> needs { Fft, Ort } fails { actas.Err } {
+    let frames = audio.len() / HOP
+    if frames == 0 { return [] }
+    let feats = p.bank.log_mel(audio, frames)?
+    group_words(p.vocab, p.decode(normalize(feats, frames), frames)?)
+}
+
+/// Each filter to mean 0 and deviation 1 over time, laid out filter by filter.
+priv fn normalize(feats: [f32], frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(feats.len())
+    for m in 0..MELS {
+        if frames == 1 {
+            out.push(feats[m])
+            continue
+        }
+        let sum: f32 = 0.0
+        for t in 0..frames { sum += feats[t * MELS + m] }
+        let mean = sum / frames.to_f32()
+        let squares: f32 = 0.0
+        for t in 0..frames {
+            let d = feats[t * MELS + m] - mean
+            squares += d * d
+        }
+        let std = (squares / (frames.to_f32() - 1.0)).sqrt() + 0.00001
+        for t in 0..frames { out.push((feats[t * MELS + m] - mean) / std) }
+    }
+    out
+}
+
+/// Position of the largest value; the last one on ties.
+priv fn argmax(x: [f32]) -> u64 {
+    let best: u64 = 0
+    let value = x[0]
+    for i in 1..x.len() { if x[i] >= value { best = i; value = x[i] } }
+    best
+}
+
+priv fn Parakeet.decode(p: Parakeet, feats: [f32], frames: u64) -> Vec<Token> needs { Ort } fails { actas.Err } {
+    p.encoder.f32("audio_signal\0", feats, [1, MELS.to_i64(), frames.to_i64()])?
+    p.encoder.i64("length\0", frames.to_i64())?
+    p.encoder.run("outputs\0", 1)?
+    let (dim, steps) = (p.encoder.dim(0, 1), p.encoder.dim(0, 2))
+    let encoded = p.encoder.read(0, 0, dim * steps)?
+    let blank = p.vocab.len() - 1
+    let last = blank
+    let h: Vec<f32> = Vec.filled(STATE_LEN, 0.0)
+    let c: Vec<f32> = Vec.filled(STATE_LEN, 0.0)
+    let frame: Vec<f32> = Vec.filled(dim, 0.0)
+    let logits: Vec<f32> = []
+    let out: Vec<Token> = []
+    let (t, emitted) = (0u64, 0u64)
+    while t < steps {
+        for d in 0..dim { frame[d] = encoded[d * steps + t] }
+        p.joint.f32("encoder_outputs\0", frame, [1, dim.to_i64(), 1])?
+        check(Ort.put_i32(p.joint.raw, "targets\0", [last.to_i32()], [1, 1]))?
+        check(Ort.put_i32(p.joint.raw, "target_length\0", [1], [1]))?
+        p.joint.f32("input_states_1\0", h, STATE)?
+        p.joint.f32("input_states_2\0", c, STATE)?
+        p.joint.run("outputs\0output_states_1\0output_states_2\0", 3)?
+        // The logits of the vocabulary, then those of the durations.
+        if logits.len() == 0 {
+            let size = Ort.floats(p.joint.raw, 0)
+            if size <= p.vocab.len() { fail actas.Err { msg: "salida del decodificador incompatible con el vocabulario" } }
+            logits = Vec.filled(size, 0.0)
+        }
+        check(Ort.read(p.joint.raw, 0, 0, mut logits))?
+        let id = argmax(logits.view_of()[..p.vocab.len()])
+        let len = argmax(logits.view_of()[p.vocab.len()..])
+        if id != blank {
+            out.push(Token { id, frame: t, len })
+            last = id
+            emitted += 1
+            check(Ort.read(p.joint.raw, 1, 0, mut h))?
+            check(Ort.read(p.joint.raw, 2, 0, mut c))?
+        }
+        if len > 0 || id == blank || emitted >= MAX_TOKENS_PER_FRAME {
+            t += std.num.max(len, 1)
+            emitted = 0
+        }
+    }
+    out
+}
+
+/// Encoder frames last 80 ms.
+priv fn frame_ms(frame: u64) -> i64 { ((frame * 8 * HOP).to_f32() / RATE.to_f32() * 1000.0).to_i64() }
+
+priv fn is_punctuation(c: u32) -> bool {
+    (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+}
+
+/// Joins tokens into words. A word starts at a space or at a token of pure punctuation, except for
+/// contractions ('re) and hyphenated tails (-two), which stay with the previous one.
+priv fn group_words(vocab: [str], tokens: [Token]) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let word = Word { text: "", start_ms: 0, end_ms: 0 }
+    // The run of letters that ends the text so far: its length, and whether it ends in `a`.
+    let (letters, after_a, first) = (0u64, false, true)
+    for k in tokens {
+        if k.id >= vocab.len() { continue }
+        let piece = vocab[k.id].replace("▁", " ")
+        if piece.starts_with("<") && piece.ends_with(">") && piece != "<unk>" { continue }
+        let digits = true
+        for c in piece.chars() { if c < '0' || c > '9' { digits = false } }
+        // SentencePiece digits carry no space: "at60" is "at 60", but "A4" stays.
+        if digits && (letters > 1 || (letters == 1 && after_a)) { piece = " $piece" }
+        for c in piece.chars() {
+            letters = if std.text.is_alphabetic(c) { letters + 1 } else { 0 }
+            after_a = c == 'a'
+        }
+        let text = piece.trim()
+        let punctuation = true
+        for c in piece.chars() { if !is_punctuation(c) { punctuation = false } }
+        let joins = text.starts_with("'") || text.starts_with("-")
+        if text.len() == 0 || ((piece.starts_with(" ") || punctuation) && !joins) || first {
+            if word.text.len() > 0 { out.push(word.clone()) }
+            word = Word { text: "", start_ms: frame_ms(k.frame), end_ms: 0 }
+        }
+        first = false
+        if text.len() == 0 { continue }
+        if word.text.len() == 0 { word.start_ms = frame_ms(k.frame) }
+        word.text.push(text)
+        word.end_ms = frame_ms(k.frame + k.len)
+    }
+    if word.text.len() > 0 { out.push(move word) }
+    out
+}
+
+test "tokens join into words" {
+    let vocab = parse_vocab("▁ho 0\nla 1\n, 2\n▁a 3\n6 4\n0 5\n▁ 6\n'll 7\n<s> 8\n<blk> 9\n")
+    let ids: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 0, 7, 8]
+    let words = group_words(vocab, [Token { id: ids[i], frame: i, len: 1 } for i in 0..ids.len()])
+    let texts: Vec<str> = [w.text.clone() for w in words]
+    assert texts == ["hola", ",", "a", "60", "ho'll"]
+    assert words[0].start_ms == 0 && words[0].end_ms == 160
+    assert words[3].start_ms == 320 && words[3].end_ms == 480
+}

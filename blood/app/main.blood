@@ -1,0 +1,83 @@
+/// `actas`: main window, recording panel and command line.
+///
+/// One resident process serves every window. `actas` and `actas popover` first try
+/// `$XDG_RUNTIME_DIR/actas-ui.sock`: if a window process is listening they hand it the request and
+/// exit at once. The daemon starts `actas --background` at login, so that the first click is fast.
+namespace app
+
+priv fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
+    if a.main {
+        sh.window_with(.Main, "Actas", ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w: 1180.0, h: 780.0 }, min: .Some(ui.Size { w: 820.0, h: 520.0 }) } })
+        sh.on_close(.Hide(.Main))
+    }
+    if a.popover {
+        sh.window_with(.Popover, "Actas Popover", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.Size { w: PANEL_W, h: PANEL_H }, focus: .Activating } })
+        sh.on_close(.Hide(.Popover))
+    }
+    sh.fd(a.listener, .Visitor)
+    if a.events.fd >= 0 { sh.fd(a.events.fd, .Events) } else { sh.every("reconnect", std.time.millis(2000), .Reconnect) }
+    if a.asks.fd >= 0 { sh.fd(a.asks.fd, .Answers) }
+    sh.every("theme", std.time.millis(1500), .Theme)
+    if a.popover && !(a.mic.still() && a.system.still()) { sh.every("meter", std.time.millis(16), .Meter) }
+    if a.playing { sh.every("playback", std.time.millis(100), .Playback) }
+    if a.settings.download is .Some(_) { sh.every("download", std.time.millis(500), .Downloading) }
+}
+
+priv fn draw(w: Win, a: App, mut v: ui.View<Msg>) { if w == .Main { draw_main(a, mut v) } else { draw_popover(a, mut v) } }
+
+/// Scrolls the transcript until segment `ix` is on screen; false while it is not laid out.
+priv fn reveal(mut r: ui.app.Runner<Win, Msg>, ix: u64) -> bool {
+    let .Some(slot) = r.find_slot(.Main) else { return true }
+    let leased = r.take_slot(slot)
+    let .Some(w) = move leased else { return true }
+    defer r.restore_slot(slot, move w)
+    let id = transcript_id()
+    let (.Some(view), .Some(row)) = (w.session.scene.rect_of(id), w.session.scene.rect_of(id.index(ix))) else { return false }
+    let now = w.session.scene.scroll_of(id)
+    if row.y < view.y || row.y + row.h > view.y + view.h {
+        let _ = w.session.scene.set_host_scroll(id, std.num.max(now + row.y - view.y - view.h * 0.3, 0.0), .Settled, w.session.now_ns())
+    }
+    true
+}
+
+priv fn run_ui(first: Option<Win>) needs { Desk, ui.WindowHost } fails { actas.Err } {
+    let path = actas.ui_socket_path()
+    let listener = actas.listen(path, "otra ventana de Actas está arrancando")?
+    defer std.sys.close_quiet(move listener)
+    let a = App.open(listener.borrow().raw_fd())
+    if first is .Some(w) { a.show(w) }
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    let tries: u64 = 0
+    loop {
+        // With nothing on screen there is nothing to do until somebody calls.
+        if !a.main && !a.popover && r.open_count() == 0 {
+            let none = ui.Cmds.new<Msg>()
+            a.on(.Visitor, mut none)
+            continue
+        }
+        if !r.next(mut a, shell, draw, { mut a, move m, mut c => a.on(move m, mut c) }) { return }
+        if a.follow is .Some(ix) {
+            tries += 1
+            if reveal(mut r, ix) || tries > 20 { a.follow = .None; tries = 0 }
+            r.wake_now()
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { Desk, ui.WindowHost } {
+        try {
+            if commands.dispatch()? is .Some(arg) {
+                run_ui(match arg { "popover" => .Some(.Popover), "--background" => .None, _ => .Some(.Main) })?
+            }
+            0
+        } catch {
+            actas.Err { msg } => {
+                std.sys.Stdio.eprintln("actas: $msg")
+                1
+            }
+        }
+    }
+}

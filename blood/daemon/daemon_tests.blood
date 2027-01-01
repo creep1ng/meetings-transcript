@@ -1,0 +1,97 @@
+namespace daemon
+
+priv fn rules() -> actas.Detection { actas.Detection { debounce_secs: 5, end_grace_secs: 30, snooze_secs: 60 } }
+
+priv fn call(app: str, title: str) -> Option<Call> {
+    if app.is_empty() { return .None }
+    if title.is_empty() { return .Some(Call { app: app.clone() }) }
+    .Some(Call { app: app.clone(), platform: .Some("Meet"), title: .Some(title.clone()), raw_title: .Some("Meet - $title") })
+}
+
+test "suggests once, after the debounce" {
+    let (c, d, o) = (rules(), Detector {}, call("brave", "Weekly"))
+    assert d.observe(0, o, false, c) == .None
+    assert d.observe(3000, o, false, c) == .None
+    let assert .Some(.Suggest(s)) = d.observe(6000, o, false, c)
+    assert s.title == .Some("Weekly") && s.app == "brave"
+    assert d.observe(9000, o, false, c) == .None
+}
+
+test "a short use of the mic is ignored and an unanswered suggestion is withdrawn" {
+    let (c, d) = (rules(), Detector {})
+    let (o, none) = (call("brave", ""), call("", ""))
+    let _ = d.observe(0, o, false, c)
+    assert d.observe(2000, none, false, c) == .None
+    assert d.observe(8000, none, false, c) == .None
+    let _ = d.observe(20_000, o, false, c)
+    assert d.observe(25_000, o, false, c) is .Some(.Suggest(_))
+    let _ = d.observe(26_000, none, false, c)
+    assert d.observe(32_000, none, false, c) == .Some(Action.Withdraw)
+}
+
+test "titles that always record, and muted apps" {
+    let (c, d, o) = (rules(), Detector {}, call("brave", "Weekly"))
+    c.auto_record_titles = ["weekly"]
+    let _ = d.observe(0, o, false, c)
+    assert d.observe(5000, o, false, c) is .Some(.AutoRecord(_))
+    c.muted_apps = ["Brave"]
+    assert call_of(Seen { apps: ["brave"], titles: [] }, actas.Titles {}, c) == .None
+}
+
+test "reports once that the recorded call ended" {
+    let (c, d) = (rules(), Detector {})
+    let (o, none) = (call("brave", ""), call("", ""))
+    let _ = d.observe(0, o, false, c)
+    let _ = d.observe(5000, o, false, c)
+    d.recording_started()
+    assert d.observe(60_000, none, true, c) == .None
+    assert d.observe(91_000, none, true, c) == .Some(Action.CallEnded)
+    assert d.observe(95_000, none, true, c) == .None
+}
+
+test "a dismissed suggestion comes back later" {
+    let (c, d, o) = (rules(), Detector {}, call("zoom", ""))
+    let _ = d.observe(0, o, false, c)
+    assert d.observe(5000, o, false, c) is .Some(.Suggest(_))
+    d.snooze(6000, c)
+    assert d.observe(30_000, o, false, c) == .None
+    assert d.observe(70_000, o, false, c) is .Some(.Suggest(_))
+}
+
+test "finds the apps that capture audio in pw-dump" {
+    let dump = std.json.Value.parse(r#"[
+        {"type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Input/Audio", "application.process.binary": "brave", "application.process.id": 4242}}},
+        {"type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Output/Audio", "application.process.binary": "firefox"}}},
+        {"type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Input/Audio", "application.name": "ZOOM VoiceEngine"}}},
+        {"type": "PipeWire:Interface:Client", "info": {"props": {}}}
+    ]"#)?
+    assert capture_apps(dump, ["brave", "firefox", "zoom"], 1) == ["brave", "zoom"]
+    assert capture_apps(dump, ["brave", "zoom"], 4242) == ["zoom"]
+}
+
+test "names the call by the title of its window" {
+    provide { actas.Host } {
+        let titles = actas.Titles.compile(actas.default_patterns())
+        let seen = Seen { apps: ["brave"], titles: ["YouTube - Brave", "Meet - abc-defg-hij - Brave"] }
+        let assert .Some(c) = call_of(seen, titles, rules())
+        assert c.platform == .Some("Meet") && c.title == .Some("abc-defg-hij") && c.app == "brave"
+        let assert .Some(other) = call_of(Seen { apps: ["brave"], titles: ["(79) Algo - YouTube - Brave"] }, titles, rules())
+        assert other.platform == .None && other.name() == .None
+        assert call_of(Seen { titles: ["Meet - abc-defg-hij - Brave"] }, titles, rules()) == .None
+    }
+}
+
+test "the pipelines are valid" {
+    provide { Gst, std.Log.Null } {
+        assert Gst.init()
+        let dir = "/tmp/actas test \"q\""
+        let desc = audio_pipeline(dir, actas.Capture {})
+        assert desc.contains("device=\"@DEFAULT_MONITOR@\"")
+        // Building makes the elements but does not start them.
+        Gst.free(build(desc, 0)?)
+        let assert .Some((x264, _)) = pick_encoder(.X264)
+        assert x264.starts_with("x264enc")
+        let assert .Some((best, _)) = pick_encoder(.Auto)
+        Gst.free(build(video_pipeline(dir, Screen { fd: 0, node: 1, label: "" }, 15, best), 0)?)
+    }
+}

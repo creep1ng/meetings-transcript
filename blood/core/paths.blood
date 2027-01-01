@@ -1,0 +1,25 @@
+/// XDG locations. Everything Actas writes lives under these directories.
+namespace actas
+
+priv fn xdg(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    if std.sys.Env.var(name) is .Some(p) && p.starts_with("/") { p } else { std.path.join(home, fallback) }
+}
+
+/// `~/.config`
+pub fn config_home() -> str needs { std.sys.Env } { xdg("XDG_CONFIG_HOME", ".config") }
+/// `~/.local/state`
+pub fn state_home() -> str needs { std.sys.Env } { xdg("XDG_STATE_HOME", ".local/state") }
+pub fn config_file() -> str needs { std.sys.Env } { "${config_home()}/actas/config.toml" }
+/// `~/.local/share/actas`
+pub fn data_dir() -> str needs { std.sys.Env } { "${xdg("XDG_DATA_HOME", ".local/share")}/actas" }
+pub fn db_file() -> str needs { std.sys.Env } { "${data_dir()}/actas.db" }
+pub fn models_dir() -> str needs { std.sys.Env } { "${data_dir()}/models" }
+/// `~/.local/state/actas` (portal restore token).
+pub fn state_dir() -> str needs { std.sys.Env } { "${state_home()}/actas" }
+
+pub fn runtime_dir() -> str needs { std.sys.Env } { std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp" }
+/// Unix socket of the daemon.
+pub fn socket_path() -> str needs { std.sys.Env } { "${runtime_dir()}/actas.sock" }
+/// Unix socket of the resident GUI process.
+pub fn ui_socket_path() -> str needs { std.sys.Env } { "${runtime_dir()}/actas-ui.sock" }

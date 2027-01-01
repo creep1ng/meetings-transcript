@@ -1,0 +1,153 @@
+/// Daemon protocol: newline-delimited JSON over the Unix socket `socket_path()`. One request per
+/// line, one response per line. After `Subscribe` the daemon keeps the connection and pushes
+/// `Event`s.
+namespace actas
+
+@derive(Eq, std.Json) @std.Json(tag: "cmd", rename_all: "snake_case")
+pub enum Request {
+    Status
+    /// Start recording. Without a title it uses the detected window title.
+    Start { pub title: Option<str>, pub video: bool }
+    Stop
+    /// Start (audio only) if idle, stop otherwise.
+    Toggle
+    TogglePause
+    Mark { pub label: Option<str> }
+    /// Answer to the "Llamada detectada" suggestion.
+    AcceptSuggestion { pub video: bool }
+    DismissSuggestion
+    /// Queue (or re-queue) a meeting for transcription.
+    Transcribe { pub meeting_id: str }
+    ReloadConfig
+    Subscribe
+    /// Push `Event.Levels` too while recording, for a meter on screen.
+    Levels { pub on: bool }
+    Quit
+}
+
+@derive(Eq, std.Json) @std.Json(tag: "type", rename_all: "snake_case")
+pub enum Response {
+    Ok
+    Status { @std.Json(flatten: true) pub status: DaemonStatus }
+    Error { pub message: str }
+}
+
+@derive(Eq, std.Json) @std.Json(tag: "event", rename_all: "snake_case")
+pub enum Event {
+    Status { @std.Json(flatten: true) pub status: DaemonStatus }
+    /// A meeting row changed (new recording, progress, transcript stored).
+    LibraryChanged { pub meeting_id: str }
+    /// Peak levels since the last event, 0..1. Only for clients that asked for them.
+    Levels { pub mic: f32, pub system: f32 }
+}
+
+@derive(Eq, std.Json)
+pub struct DaemonStatus {
+    pub recording: Option<RecordingStatus> = .None
+    pub suggestion: Option<Suggestion> = .None
+    pub transcribing: Option<JobStatus> = .None
+    pub queued: u64 = 0
+    /// Missing model files; transcription waits until they exist.
+    pub missing_models: Vec<str> = []
+}
+
+/// `idle` | `suggest` | `recording` | `paused`, for bar widgets.
+pub fn DaemonStatus.state_name(s: DaemonStatus) -> str {
+    match s.recording {
+        .Some(r) => if r.paused { "paused" } else { "recording" }
+        .None => if s.suggestion is .Some(_) { "suggest" } else { "idle" }
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct RecordingStatus {
+    pub meeting_id: str
+    pub title: str
+    pub platform: Option<str>
+    pub elapsed_ms: i64
+    pub paused: bool
+    pub video: bool
+    /// What the portal is capturing, e.g. "Ventana compartida".
+    pub source: Option<str>
+    pub encoder: Option<str>
+    /// Peak levels, 0..1.
+    pub mic_level: f32
+    pub system_level: f32
+    pub bytes_written: u64
+    pub disk_free: u64
+    /// The call that triggered the recording seems to have ended.
+    pub call_ended: bool
+}
+
+@derive(Eq, std.Json)
+pub struct Suggestion { pub app: str, pub title: Option<str>, pub platform: Option<str> }
+
+@derive(Eq, std.Json)
+pub struct JobStatus { pub meeting_id: str, pub title: str, pub progress: f32, pub stage: str }
+
+pub fn connect(path: str) -> std.os.Fd needs { std.sys.Unix } fails { Err } {
+    try { std.sys.Unix.connect(path)? } catch {
+        std.sys.IoError { .. } => fail Err { msg: "no se pudo conectar con $path (¿está actasd en marcha?)" }
+    }
+}
+
+pub fn send_line(fd: std.os.Fd, text: str) needs { std.sys.Fs } fails { Err } {
+    try { std.sys.Fs.write_all(fd, "$text\n")? } catch {
+        std.sys.IoError { kind, .. } => fail Err { msg: "el demonio cerró la conexión ($kind)" }
+    }
+}
+
+/// Splits what arrives on a socket into lines.
+pub struct LineReader { buf: std.bytes.Bytes = std.bytes.Bytes.new(), scanned: u64 = 0 }
+
+/// Blocks for more bytes; false at end of stream.
+pub fn LineReader.fill(mut r: LineReader, fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.read_some(fd, mut r.buf)? > 0 } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn LineReader.push(mut r: LineReader, bytes: [u8]) { r.buf.push_bytes(bytes) }
+
+pub fn LineReader.next(mut r: LineReader) -> Option<str> {
+    let n = r.buf.len()
+    // A long transcript can span many reads. Only scan the newly arrived bytes.
+    let end = r.buf.view_of().find_byte(r.scanned, n, '\n')
+    if end == n { r.scanned = n; return .None }
+    r.scanned = 0
+    let line = std.text.from_utf8_lossy(r.buf.view_range(0, end))
+    r.buf.consume(end + 1)
+    .Some(line)
+}
+
+/// One blocking request/response round trip.
+pub fn request(req: Request) -> Response needs { std.sys.Env, std.sys.Fs, std.sys.Unix } fails { Err } {
+    let fd = connect(socket_path())?
+    defer std.sys.close_quiet(move fd)
+    send_line(fd, std.json.encode(req))?
+    let r = LineReader {}
+    loop {
+        if r.next() is .Some(line) {
+            break try { std.json.decode<Response>(line)? } catch {
+                std.json.Bad { .. } => fail Err { msg: "respuesta inválida del demonio" }
+            }
+        }
+        if !r.fill(fd) { fail Err { msg: "el demonio cerró la conexión" } }
+    }
+}
+
+/// Like `request`, but a `Response.Error` becomes a failure.
+pub fn call(req: Request) -> Response needs { std.sys.Env, std.sys.Fs, std.sys.Unix } fails { Err } {
+    let r = request(req)?
+    if r is .Error(message) { fail Err { msg: message.clone() } }
+    r
+}
+
+test "the wire format matches the Rust daemon" {
+    assert std.json.encode(Request.Start { title: .None, video: true }) == r#"{"cmd":"start","title":null,"video":true}"#
+    assert std.json.encode(Request.TogglePause) == r#"{"cmd":"toggle_pause"}"#
+    assert std.json.decode<Request>(r#"{"cmd":"mark","label":"tarea"}"#)? == Request.Mark(.Some("tarea"))
+    assert std.json.encode(Event.LibraryChanged("x")) == r#"{"event":"library_changed","meeting_id":"x"}"#
+    assert std.json.encode(Request.Levels(true)) == r#"{"cmd":"levels","on":true}"#
+    let idle = r#"{"type":"status","recording":null,"suggestion":null,"transcribing":null,"queued":0,"missing_models":[]}"#
+    assert std.json.encode(Response.Status(DaemonStatus {})) == idle
+    assert std.json.decode<Response>(idle)? == Response.Status(DaemonStatus {})
+}

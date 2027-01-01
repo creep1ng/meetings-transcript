@@ -1,0 +1,195 @@
+/// `actasd`: detects calls, records audio and screen, and transcribes locally.
+///
+/// The main thread owns the state and waits on every descriptor at once: IPC clients, the session
+/// bus, signals, and the answers of the two threads of `worker.blood`.
+namespace daemon
+
+pub const VERSION: str = "0.1.0"
+
+const LISTENER: u64 = 1
+const BUS: u64 = 2
+const SIGNALS: u64 = 3
+const THREADS: u64 = 4
+/// Tokens from here on are clients.
+const CLIENTS: u64 = 100
+
+const DETECT_MS: i64 = 2000
+const TICK_MS: i64 = 250
+/// While somebody looks at the meter.
+const METER_MS: i64 = 33
+
+struct Client { id: u64, fd: i32, reader: actas.LineReader = actas.LineReader {}, subscribed: bool = false }
+
+pub layer Runtime = { Machine, std.sys.Poll.Live, std.sys.Signals.Live }
+
+priv fn io(e: std.sys.IoError) -> actas.Err { actas.Err { msg: "${e.path}: ${e.kind}" } }
+
+priv fn watch(mut p: std.sys.Poller, fd: i32, token: u64) needs { std.sys.Poll } fails { actas.Err } {
+    try { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))? } catch { e => fail io(e) }
+}
+
+/// Sends the pending lines. A client that is gone, or does not read, is dropped.
+priv fn flush(mut d: Daemon, mut clients: Vec<Client>, mut p: std.sys.Poller) needs { Runtime } {
+    let gone: Vec<u64> = []
+    for (to, line) in d.lines {
+        for c in clients {
+            let mine = if to is .Some(id) { id == c.id } else { c.subscribed }
+            if mine && !gone.contains(c.id) && !actas.Socket.send(c.fd, "$line\n") { gone.push(c.id) }
+        }
+    }
+    d.lines.clear()
+    for id in gone { drop_client(mut clients, mut p, id) }
+}
+
+priv fn drop_client(mut clients: Vec<Client>, mut p: std.sys.Poller, id: u64) needs { Runtime } {
+    let .Some(i) = clients.find_index({ c => c.id == id }) else { return }
+    let _ = try std.sys.Poll.deregister(mut p, clients[i].fd)
+    actas.Socket.close(clients[i].fd)
+    let _ = clients.try_remove(i)
+}
+
+/// Reads what a client sent; false when it left.
+priv fn serve(mut d: Daemon, mut c: Client) -> bool needs { Runtime, std.Log } {
+    let chunk: [u8; 4096] = [0; 4096]
+    let passed: i32 = -1
+    let n = actas.Socket.recv(c.fd, mut chunk, mut passed, 0)
+    if n < 0 { return false }
+    c.reader.push(chunk[..n.to_u64()])
+    while c.reader.next() is .Some(line) { if d.on_line(c.id, line) { c.subscribed = true } }
+    true
+}
+
+priv fn main_loop(mut d: Daemon, listener: i32, signals: std.sys.SignalWatcher, mut p: std.sys.Poller, chores: std.sync.Channel<Chore>, work: std.sync.Channel<Work>, done: std.sync.Channel<Done>) needs { Runtime, std.Log } fails { actas.Err } {
+    let clock = std.time.Timer.start()
+    let clients: Vec<Client> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let next_client = CLIENTS
+    let (next_detect, next_tick, next_meter) = (0i64, 0i64, 0i64)
+    let observing = false
+    d.emit_status()
+    loop {
+        d.now = clock.elapsed_ms().to_i64()
+        if d.now >= next_detect && !observing {
+            next_detect = d.now + DETECT_MS
+            if d.detection() is .Some(c) {
+                observing = true
+                d.chores.push(.Observe(c))
+            }
+        }
+        if d.recording() && d.now >= next_tick {
+            next_tick = d.now + TICK_MS
+            d.tick()
+        }
+        d.meters.retain({ id => clients.any({ c => c.id == id }) })
+        if d.recording() && d.meters.len() > 0 && d.now >= next_meter {
+            next_meter = d.now + METER_MS
+            d.emit_levels()
+        }
+        for c in move std.mem.take(mut d.chores) { let _ = chores.try_send(move c) }
+        for w in move std.mem.take(mut d.work) { let _ = work.try_send(move w) }
+        flush(mut d, mut clients, mut p)
+        if d.quitting && d.idle() { return }
+
+        let until = if d.recording() { std.num.min(next_tick, next_detect) } else { next_detect }
+        if d.recording() && d.meters.len() > 0 { until = std.num.min(until, next_meter) }
+        let wait = std.num.max(until - d.now, 1).to_u64() * 1_000_000
+        let _ = try { std.sys.Poll.wait(mut p, mut events, .Some(wait))? } catch { e => fail io(e) }
+        d.now = clock.elapsed_ms().to_i64()
+        for e in events {
+            match e.token.raw {
+                LISTENER => {
+                    let fd = actas.Socket.accept(listener)
+                    if fd < 0 { continue }
+                    watch(mut p, fd, next_client)?
+                    clients.push(Client { id: next_client, fd })
+                    next_client += 1
+                }
+                BUS => read_bus(mut d, mut p)
+                SIGNALS => if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { d.shutdown() }
+                THREADS => {}
+                id => {
+                    let .Some(i) = clients.find_index({ c => c.id == id }) else { continue }
+                    if !serve(mut d, mut clients[i]) { drop_client(mut clients, mut p, id) }
+                }
+            }
+        }
+        while done.try_recv() is .Ok(x) {
+            if x is .Observed(_) { observing = false }
+            d.on_done(move x)
+        }
+    }
+}
+
+priv fn read_bus(mut d: Daemon, mut p: std.sys.Poller) needs { Runtime, std.Log } {
+    let fd = d.bus.fd
+    if fd < 0 { return }
+    let got = try d.bus.fill(0)
+    loop {
+        let m = try d.bus.next()
+        match move m {
+            .Ok(.Some(m)) => d.on_message(m)
+            .Ok(.None) => break
+            .Err(e) => {
+                d.on_wire(.Err(e))
+                break
+            }
+        }
+    }
+    if got is .Err(e) { d.on_wire(.Err(e)) }
+    if d.bus.fd != fd { let _ = try std.sys.Poll.deregister(mut p, fd) }
+}
+
+priv fn run() needs { Runtime, engine.Fft, engine.Ort, std.tasks.Tasks, std.Log } fails { actas.Err } {
+    let socket = actas.socket_path()
+    let listener = actas.listen(socket, "actasd ya está en marcha ($socket)")?
+    defer std.sys.close_quiet(move listener)
+    let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { e => fail io(e) }
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let bus = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=${actas.runtime_dir()}/bus"
+    let places = Places { db: actas.db_file(), state_dir: actas.state_dir(), bus }
+    let d = Daemon.open(actas.load_config(), places.clone())?
+
+    let p = try { std.sys.Poll.open()? } catch { e => fail io(e) }
+    let waker = try { p.waker(std.sys.Token { raw: THREADS })? } catch { e => fail io(e) }
+    defer waker.release()
+    watch(mut p, listener.borrow().raw_fd(), LISTENER)?
+    if d.bus.fd >= 0 { watch(mut p, d.bus.fd, BUS)? }
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { watch(mut p, fd.raw_fd(), SIGNALS)? }
+
+    let chores = std.sync.Channel.unbounded<Chore>()
+    let work = std.sync.Channel.unbounded<Work>()
+    let done = std.sync.Channel.unbounded<Done>()
+    defer { chores.release(); work.release(); done.release() }
+    // Warm up the resident GUI process, so that the first click opens at once.
+    open_app(["--background"])
+    std.Log.info("actasd en marcha ($socket)")
+    let result: Result<(), actas.Err> = .Ok(())
+    scope {
+        let a = fork { run_chores(places, chores, Outbox { sink: done.sink(), waker: waker.share() }) }
+        let b = fork { run_worker(places, work, Outbox { sink: done.sink(), waker: waker.share() }) }
+        result = try main_loop(mut d, listener.borrow().raw_fd(), signals, mut p, chores, work, done)
+        std.Log.info("cerrando actasd")
+        let _ = try std.sys.Fs.remove(socket)
+        // A transcription in course starts again next time.
+        std.sys.Process.exit(if result is .Err(_) { 1 } else { 0 })
+        let _ = a.join()
+        let _ = b.join()
+    }
+    result?
+}
+
+pub fn main() -> u8 {
+    provide { Runtime, engine.Fft, engine.Ort, std.tasks.PoolTasks, std.Log.Null, log.Stderr(log.Stderr.Config { format: .Text, min_level: .Info }) } {
+        if std.sys.Env.arg(0) == .Some("--engine") { return serve_engine() }
+        if std.sys.Env.arg(0) is .Some(a) && (a == "--version" || a == "-V") {
+            actas.print("actasd $VERSION\n")
+            return 0
+        }
+        try { run()?; 0 } catch {
+            actas.Err { msg } => {
+                std.sys.Stdio.eprintln("Error: $msg")
+                1
+            }
+        }
+    }
+}
