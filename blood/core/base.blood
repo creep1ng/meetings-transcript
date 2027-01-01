@@ -1,0 +1,69 @@
+/// Shared types for the Actas daemon, GUI and CLI.
+namespace actas
+
+/// Every expected failure, already worded for the user.
+@derive(Eq)
+pub struct Err { pub msg: str }
+
+impl std.Show for Err {
+    fn show(x: Self, mut s: str) { s.push(x.msg) }
+}
+
+/// What the core asks from the machine.
+pub layer Host = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Unix.Live }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Milliseconds as `H:MM:SS` (or `MM:SS` under one hour).
+pub fn fmt_ms(ms: i64) -> str {
+    let total = std.num.max(ms, 0) / 1000
+    let h = total / 3600
+    let m = two(total / 60 % 60)
+    let s = two(total % 60)
+    if h > 0 { "$h:$m:$s" } else { "$m:$s" }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// Local wall-clock text of a unix time in milliseconds; `fmt` is strftime-like.
+pub fn local_time(ms: i64, fmt: str) -> str needs { std.sys.Clock } {
+    let at = std.time.Timestamp { ns: ms * 1_000_000 }
+    let dt = try { std.time.local(at)? } catch { std.sys.IoError { .. } => std.time.utc(at) }
+    std.time.format_civil(dt, fmt)
+}
+
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { Err } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Err { msg: "no se pudo leer $path: $kind" }
+        std.Malformed { .. } => fail Err { msg: "$path no es UTF-8" }
+    }
+}
+
+/// Writes atomically (temporary file and rename), creating the directory.
+pub fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Err } {
+    let tmp = "$path.tmp"
+    try {
+        if (try std.path.parent(path)).ok() is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write(tmp, std.bytes.of_str(text))?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Err { msg: "no se pudo escribir $path: $kind" }
+    }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+test "formats durations" {
+    assert fmt_ms(0) == "00:00"
+    assert fmt_ms(61_500) == "01:01"
+    assert fmt_ms(3_723_000) == "1:02:03"
+}
+
+/// Writes to standard output; a closed pipe is not an error.
+pub fn print(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out_no_sigpipe(s)? } catch {
+        std.sys.IoError { kind, .. } => if kind != .BrokenPipe { std.sys.Stdio.eprintln("escribiendo la salida: $kind") }
+    }
+}

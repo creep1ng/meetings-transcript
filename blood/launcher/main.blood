@@ -1,0 +1,21 @@
+/// Only exec the desktop when the resident process is absent. Keep the PID,
+/// environment, and process name for the daemon and the Noctalia widget.
+namespace launcher
+
+pub fn main() -> u8 {
+    provide { commands.Shell, std.sys.ProcSys } {
+        try {
+            if commands.dispatch()? is .Some(arg) {
+                let exe = std.sys.Process.self_path()?
+                let dir = (try std.path.parent(exe)).ok() ?? "."
+                let ui = "$dir/.actas-ui/actas"
+                std.sys.exec_replace(ui, ["actas", arg.clone()], std.sys.Env.snapshot())?
+            }
+            0
+        } catch {
+            actas.Err { msg } => { std.sys.Stdio.eprintln("actas: $msg"); 1 }
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("actas: $kind"); 1 }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("actas: no se pudo abrir .actas-ui/actas (errno $code)"); 1 }
+        }
+    }
+}

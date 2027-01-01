@@ -1,0 +1,556 @@
+/// State of the resident window process, and what every message does to it.
+namespace app
+
+pub extern service Player {
+    fn open(@ptr desc: [u8]) -> u64 = "actas_player_open"
+    fn run(p: u64, playing: bool) = "actas_player_run"
+    fn seek(p: u64, ms: i64) = "actas_player_seek"
+    fn position(p: u64) -> i64 = "actas_player_position"
+    fn over(p: u64) -> bool = "actas_player_over"
+    fn close(p: u64) = "actas_player_close"
+}
+
+/// Where the compositor puts the next panel that opens.
+@repr(C) @derive(Copy)
+pub struct LayerRequest { layer: u32, anchors: u32, top: i32, right: i32, bottom: i32, left: i32, zone: i32, keyboard: u32, output: u32 }
+
+pub extern service Layer { fn stage(request: [LayerRequest]) = "blood_linux_stage_layer" }
+
+pub layer Desk = { Player, Layer, commands.Shell }
+
+@derive(Copy, Eq)
+pub enum Win { Main, Popover }
+@derive(Copy, Eq)
+pub enum Page { Library, Settings }
+@derive(Copy, Eq)
+pub enum Pane { Transcript, Speakers, Marks }
+
+/// A question on top of the main window. Those with a text field edit `App.edit`.
+@derive(Eq)
+pub enum Dialog {
+    RenameMeeting(str)
+    RenameSpeaker(i64)
+    SaveVoice(i64)
+    RenameVoice(i64)
+    DeleteMeeting { id: str, title: str }
+    DeleteVoice { id: i64, name: str }
+    Codex
+    Download(u64)
+}
+
+@derive(Eq)
+pub enum Msg {
+    // What happens outside.
+    Events
+    Answers
+    Visitor
+    Reconnect
+    Theme
+    Playback
+    Downloading
+    Meter
+    Fade(u64)
+    // Windows.
+    Show(Win)
+    Hide(Win)
+    Cancel
+    // Daemon.
+    Ask(actas.Request)
+    // Library.
+    Home
+    Search(str)
+    OpenHit(u64)
+    Select(str)
+    Go(Page)
+    Tab(Pane)
+    TogglePlay
+    PlayFrom { ms: i64, segment: Option<u64> }
+    Export
+    Video
+    Folder
+    // Dialogs.
+    Open(Dialog)
+    Edit(str)
+    Accept
+    // Settings.
+    Set(Setting)
+    Save
+}
+
+pub struct Toast { pub id: u64, pub text: str, pub error: bool }
+
+/// One end of a connection with the daemon.
+struct Link { fd: i32 = -1, reader: actas.LineReader = actas.LineReader {} }
+
+/// A meter that moves to the last level a little in every frame: fast up, slow down.
+@derive(Copy)
+pub struct Needle { pub at: f32 = 0.0, pub to: f32 = 0.0 }
+
+pub fn Needle.still(n: Needle) -> bool { n.at == n.to }
+
+pub fn Needle.step(mut n: Needle) {
+    n.at += (n.to - n.at) * if n.to > n.at { 0.5 } else { 0.14 }
+    // Less than a pixel away.
+    if std.f32.abs(n.to - n.at) < 0.003 { n.at = n.to }
+}
+
+pub struct App {
+    /// Where other processes ask for a window.
+    pub listener: i32
+    pub main: bool = false
+    pub popover: bool = false
+    pub p: Palette
+    stamp: (i64, i64, i64)
+    pub status: Option<actas.DaemonStatus> = .None
+    pub offline: bool = false
+    /// What the meters show, and the daemon was asked for levels.
+    pub mic: Needle = Needle {}
+    pub system: Needle = Needle {}
+    metering: bool = false
+    pub events: Link = Link {}
+    pub asks: Link = Link {}
+    /// Why the last request failed, for the panel.
+    pub panel_error: str = ""
+    db: Option<actas.Db> = .None
+    pub db_error: str = ""
+    pub meetings: Vec<actas.Meeting> = []
+    /// Group and date of each meeting.
+    pub groups: Vec<str> = []
+    pub dates: Vec<str> = []
+    pub selected: str = ""
+    pub detail: Option<actas.Transcript> = .None
+    pub has_video: bool = false
+    /// When the selected meeting began.
+    pub started: str = ""
+    pub page: Page = .Library
+    pub tab: Pane = .Transcript
+    pub query: str = ""
+    pub hits: Vec<actas.SearchHit> = []
+    /// The pipeline of the selected meeting; 0 until it plays.
+    player: u64 = 0
+    pub playing: bool = false
+    pub position: i64 = 0
+    pub current: Option<u64> = .None
+    /// Transcript segment to bring into view.
+    pub follow: Option<u64> = .None
+    pub dialog: Option<Dialog> = .None
+    pub edit: str = ""
+    pub toasts: Vec<Toast> = []
+    next_toast: u64 = 0
+    pub settings: Settings = Settings {}
+}
+
+pub fn App.open(listener: i32) -> App needs { Desk } {
+    App { listener, p: load_scheme().palette(), stamp: theme_stamp() }
+}
+
+// ---------- daemon ----------
+
+priv fn Link.close(mut l: Link) needs { actas.Socket } {
+    if l.fd >= 0 { actas.Socket.close(l.fd) }
+    l = Link {}
+}
+
+priv fn Link.dial(mut l: Link) -> bool needs { actas.Socket, std.sys.Env } {
+    if l.fd < 0 { l.fd = actas.Socket.connect("${actas.socket_path()}\0") }
+    l.fd >= 0
+}
+
+/// The lines that arrived; closes itself when the daemon is gone.
+priv fn Link.lines(mut l: Link) -> Vec<str> needs { actas.Socket } {
+    let chunk: [u8; 16384] = [0; 16384]
+    let passed: i32 = -1
+    let out: Vec<str> = []
+    let n = actas.Socket.recv(l.fd, mut chunk, mut passed, 0)
+    if n < 0 { l.close(); return out }
+    l.reader.push(chunk[..n.to_u64()])
+    while l.reader.next() is .Some(line) { out.push(line) }
+    out
+}
+
+pub fn App.connect(mut a: App) needs { Desk } {
+    if a.events.fd >= 0 { return }
+    let ok = a.events.dial() && actas.Socket.send(a.events.fd, "${std.json.encode(actas.Request.Subscribe)}\n")
+    if !ok { a.events.close() }
+    a.offline = !ok
+    a.metering = false
+    a.follow_levels()
+}
+
+/// Asks for levels only while the panel shows them.
+priv fn App.follow_levels(mut a: App) needs { Desk } {
+    if a.events.fd < 0 || a.metering == a.popover { return }
+    a.metering = a.popover
+    if !actas.Socket.send(a.events.fd, "${std.json.encode(actas.Request.Levels(a.popover))}\n") { a.events.close() }
+}
+
+priv fn App.hear(mut a: App, mic: f32, system: f32) {
+    // The eye reads loudness, not amplitude.
+    a.mic.to = mic.sqrt()
+    a.system.to = system.sqrt()
+}
+
+priv fn App.on_events(mut a: App) needs { Desk } {
+    for line in a.events.lines() {
+        let event = try { std.json.decode<actas.Event>(line)? } catch { std.json.Bad { .. } => continue }
+        match move event {
+            .Status(s) => {
+                if s.recording is .Some(r) { a.hear(r.mic_level, r.system_level) } else { a.hear(0.0, 0.0) }
+                a.status = .Some(s)
+                a.offline = false
+            }
+            .Levels { mic, system } => a.hear(mic, system)
+            .LibraryChanged(_) => a.refresh()
+        }
+    }
+    if a.events.fd < 0 { a.offline = true }
+}
+
+priv fn App.ask(mut a: App, r: actas.Request, mut c: ui.Cmds<Msg>) needs { Desk } {
+    if !a.asks.dial() || !actas.Socket.send(a.asks.fd, "${std.json.encode(r)}\n") {
+        a.asks.close()
+        a.fail_with("no se pudo conectar con ${actas.socket_path()} (¿está actasd en marcha?)", mut c)
+    }
+}
+
+priv fn App.on_answers(mut a: App, mut c: ui.Cmds<Msg>) needs { Desk } {
+    for line in a.asks.lines() {
+        let answer = try { std.json.decode<actas.Response>(line)? } catch { std.json.Bad { .. } => continue }
+        if answer is .Error(m) { a.fail_with(m, mut c) } else { a.panel_error = "" }
+    }
+}
+
+// ---------- notices ----------
+
+priv fn App.say(mut a: App, text: str, mut c: ui.Cmds<Msg>) {
+    a.next_toast += 1
+    a.toasts.push(Toast { id: a.next_toast, text: text.clone(), error: false })
+    c.after(std.time.millis(5000), .Fade(a.next_toast))
+}
+
+/// Errors stay until the user closes them.
+priv fn App.fail_with(mut a: App, text: str, mut c: ui.Cmds<Msg>) {
+    if a.popover { a.panel_error = text.clone() }
+    if !a.main { return }
+    a.next_toast += 1
+    a.toasts.push(Toast { id: a.next_toast, text: text.clone(), error: true })
+}
+
+priv fn App.report(mut a: App, r: Result<(), actas.Err>, mut c: ui.Cmds<Msg>) { if r is .Err(e) { a.fail_with(e.msg, mut c) } }
+
+// ---------- library ----------
+
+priv fn App.library(a: App) -> actas.Db fails { actas.Err } {
+    if a.db is .Some(db) { db } else { fail actas.Err { msg: a.db_error.clone() } }
+}
+
+priv fn App.reload_meetings(mut a: App) needs { Desk } {
+    try {
+        a.meetings = a.library()?.meetings()?
+        a.db_error = ""
+    } catch { actas.Err { msg } => a.db_error = msg }
+    a.date_meetings()
+}
+
+priv fn App.reload_detail(mut a: App) needs { Desk } {
+    a.detail = try { actas.load_transcript(a.library()?, a.selected)? } catch { actas.Err { .. } => .None }
+    a.has_video = if a.detail is .Some(d) { actas.exists(d.meeting.video_path()) } else { false }
+    a.started = if a.detail is .Some(d) { actas.local_time(d.meeting.started_at, "%d/%m/%Y %H:%M") } else { "" }
+}
+
+/// After a change in the library: keeps the selection, or takes the newest meeting.
+priv fn App.refresh(mut a: App) needs { Desk } {
+    a.reload_meetings()
+    if a.meetings.any({ m => m.id == a.selected }) { return a.reload_detail() }
+    a.select_newest()
+}
+
+priv fn App.select_newest(mut a: App) needs { Desk } {
+    a.select(if a.meetings.len() > 0 { a.meetings[0].id.clone() } else { "" })
+}
+
+priv fn App.select(mut a: App, id: str) needs { Desk } {
+    if a.selected != id {
+        a.stop_player()
+        a.position = 0
+        a.current = .None
+    }
+    a.selected = id.clone()
+    a.page = .Library
+    a.reload_detail()
+}
+
+priv fn App.run_search(mut a: App) needs { Desk } {
+    a.hits = try { if a.query.trim().is_empty() { [] } else { a.library()?.search(a.query, 50)? } } catch { actas.Err { .. } => [] }
+}
+
+/// `transcript.md` holds the names of the speakers and of the meeting.
+priv fn App.rewrite_markdown(a: App) needs { Desk } {
+    if a.detail is .Some(d) && d.meeting.status == .Done { let _ = try { actas.write_transcript_md(a.library()?, a.selected)? } }
+}
+
+/// Index of the segment playing at `ms`.
+pub fn segment_at(segments: [actas.Segment], ms: i64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..segments.len { if segments[i].start_ms <= ms && ms < segments[i].end_ms + 800 { found = .Some(i) } }
+    found
+}
+
+priv fn App.export_all(mut a: App, mut c: ui.Cmds<Msg>) needs { Desk } fails { actas.Err } {
+    let .Some(d) = a.detail else { return }
+    let dir = "${d.meeting.dir}/exports"
+    for f in actas.FORMATS { actas.write_file("$dir/transcripcion.${f.extension()}", d.render(f))? }
+    a.say("Exportado en Markdown, TXT, SRT y JSON", mut c)
+    open_folder(dir)?
+}
+
+// ---------- playback ----------
+
+priv fn App.stop_player(mut a: App) needs { Player } {
+    if a.player != 0 { Player.close(a.player) }
+    a.player = 0
+    a.playing = false
+}
+
+priv fn branch(path: str) -> str { "filesrc location=\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\" ! wavparse ! audioconvert ! audioresample ! mix. " }
+
+priv fn App.ensure_player(mut a: App) needs { Desk } fails { actas.Err } {
+    if a.player != 0 { return }
+    let .Some(d) = a.detail else { fail actas.Err { msg: "no hay ninguna reunión" } }
+    let desc = "audiomixer name=mix ! audioconvert ! autoaudiosink "
+    let tracks: u64 = 0
+    for path in [d.meeting.mic_wav(), d.meeting.system_wav()] { if actas.exists(path) { desc.push(branch(path)); tracks += 1 } }
+    if tracks == 0 { fail actas.Err { msg: "la reunión no tiene audio" } }
+    a.player = Player.open("$desc\0")
+    if a.player == 0 { fail actas.Err { msg: "no se pudo reproducir el audio" } }
+}
+
+priv fn App.play_from(mut a: App, ms: i64) needs { Desk } fails { actas.Err } {
+    a.ensure_player()?
+    Player.seek(a.player, ms)
+    Player.run(a.player, true)
+    a.playing = true
+    a.position = ms
+}
+
+priv fn App.pause(mut a: App) needs { Player } {
+    Player.run(a.player, false)
+    a.playing = false
+}
+
+priv fn App.on_playback(mut a: App) needs { Desk } {
+    if a.player == 0 || !a.playing { return }
+    if Player.over(a.player) {
+        a.pause()
+        Player.seek(a.player, 0)
+        a.position = 0
+        a.current = .None
+        return
+    }
+    a.position = Player.position(a.player)
+    let .Some(d) = a.detail else { return }
+    let now = segment_at(d.segments, a.position)
+    if now != a.current {
+        a.current = now
+        a.follow = now
+    }
+}
+
+// ---------- windows ----------
+
+pub fn App.show(mut a: App, w: Win) needs { Desk } {
+    a.connect()
+    if w == .Popover {
+        // Anchored top right like the shell's own panels, below the bar's exclusive zone.
+        Layer.stage([LayerRequest { layer: 2, anchors: 9, top: 8, right: 8, bottom: 0, left: 0, zone: 0, keyboard: 2, output: std.u32.MAX }])
+        a.panel_error = ""
+        a.popover = true
+        a.follow_levels()
+        return
+    }
+    if a.main { return }
+    a.main = true
+    try { a.db = .Some(actas.open_db(actas.db_file())?) } catch { actas.Err { msg } => { a.db_error = msg } }
+    a.settings = Settings.load(actas.load_config())
+    a.reload_meetings()
+    a.select_newest()
+    // Undocumented: open a given page, for screenshots and debugging.
+    match std.sys.Env.var("ACTAS_START_PAGE") ?? "" {
+        "settings" => { a.page = .Settings; a.reload_voices() }
+        "speakers" => a.tab = .Speakers
+        "marks" => a.tab = .Marks
+        _ => {}
+    }
+}
+
+pub fn App.hide(mut a: App, w: Win) needs { Desk } {
+    if w == .Popover { a.popover = false; a.follow_levels() } else {
+        a.main = false
+        a.stop_player()
+        if a.db is .Some(db) { db.close() }
+        a = App { listener: a.listener, p: a.p.clone(), stamp: a.stamp, popover: a.popover, status: a.status.clone(), offline: a.offline, events: move a.events, asks: move a.asks, metering: a.metering, mic: a.mic, system: a.system }
+    }
+    // Nothing on screen: nothing to follow.
+    if !a.main && !a.popover {
+        a.events.close()
+        a.asks.close()
+        a.status = .None
+    }
+}
+
+/// A line that another process left in our socket.
+priv fn App.on_visitor(mut a: App) needs { Desk } {
+    let fd = actas.Socket.accept(a.listener)
+    if fd < 0 { return }
+    defer actas.Socket.close(fd)
+    let chunk: [u8; 1024] = [0; 1024]
+    let passed: i32 = -1
+    let n = actas.Socket.recv(fd, mut chunk, mut passed, 500)
+    if n <= 0 { return }
+    let line = std.text.from_utf8_lossy(chunk[..n.to_u64()]).trim().clone()
+    match line {
+        "main" => a.show(.Main)
+        "popover" => if a.popover { a.hide(.Popover) } else { a.show(.Popover) }
+        _ => if line.starts_with("download") { a.settings.on_download(line) }
+    }
+}
+
+// ---------- dialogs ----------
+
+priv fn App.open_dialog(mut a: App, move d: Dialog, mut c: ui.Cmds<Msg>) {
+    a.edit = match d {
+        .RenameMeeting(_) => if a.detail is .Some(t) { t.meeting.title.clone() } else { "" }
+        .RenameSpeaker(id) => a.speaker_name(id)
+        .SaveVoice(id) => {
+            let name = a.speaker_name(id)
+            if name.starts_with("Hablante") { "" } else { name }
+        }
+        .RenameVoice(id) => if a.settings.voices.find_index({ v => v.id == id }) is .Some(i) { a.settings.voices[i].name.clone() } else { "" }
+        _ => ""
+    }
+    if d is .RenameMeeting(_) | .RenameSpeaker(_) | .SaveVoice(_) | .RenameVoice(_) { c.focus(edit_field()) }
+    a.dialog = .Some(move d)
+}
+
+priv fn App.speaker_name(a: App, id: i64) -> str {
+    let .Some(d) = a.detail else { return "" }
+    if d.speakers.find_index({ s => s.id == id }) is .Some(i) { d.speakers[i].display_name().to_owned() } else { "" }
+}
+
+/// Does what the open dialog asks. A name left empty changes nothing.
+priv fn App.accept(mut a: App, mut c: ui.Cmds<Msg>) needs { Desk } fails { actas.Err } {
+    let .Some(d) = move std.mem.take(mut a.dialog) else { return }
+    let name = a.edit.trim().clone()
+    match move d {
+        .RenameMeeting(id) => if !name.is_empty() {
+            a.library()?.rename_meeting(id, name)?
+            a.refresh()
+            a.rewrite_markdown()
+        }
+        .RenameSpeaker(id) => {
+            a.library()?.rename_speaker(id, name)?
+            a.reload_detail()
+            a.rewrite_markdown()
+        }
+        .SaveVoice(id) => {
+            let _ = a.library()?.save_voice_from_speaker(id, name)?
+            a.say("Voz «$name» guardada", mut c)
+            a.reload_voices()
+            a.reload_detail()
+            a.rewrite_markdown()
+        }
+        .RenameVoice(id) => if !name.is_empty() {
+            a.library()?.rename_voice(id, name)?
+            a.reload_voices()
+        }
+        .DeleteVoice { id, .. } => {
+            a.library()?.delete_voice(id)?
+            a.reload_voices()
+            a.reload_detail()
+        }
+        .DeleteMeeting { id, .. } => {
+            a.stop_player()
+            if a.library()?.delete_meeting(id)? is .Some(dir) { let _ = try std.sys.Fs.remove_tree(dir) }
+            a.refresh()
+        }
+        .Codex => if a.detail is .Some(t) { open_codex(actas.load_config().summary, t.meeting)? }
+        .Download(_) => {
+            a.settings.start_download()
+            // It is a process of its own, so that closing the window does not interrupt it.
+            let own = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "actas" }
+            detach([own, "models", "download", "--yes"], "")?
+        }
+    }
+}
+
+pub fn App.reload_voices(mut a: App) needs { Desk } { a.settings.voices = try { a.library()?.voices()? } catch { actas.Err { .. } => [] } }
+
+// ---------- messages ----------
+
+pub fn App.on(mut a: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { Desk } {
+    match move m {
+        .Events => a.on_events()
+        .Answers => a.on_answers(mut c)
+        .Visitor => a.on_visitor()
+        .Reconnect => a.connect()
+        .Meter => { a.mic.step(); a.system.step() }
+        .Theme => {
+            let now = theme_stamp()
+            if now != a.stamp { a.stamp = now; a.p = load_scheme().palette() }
+        }
+        .Playback => a.on_playback()
+        .Downloading => a.settings.measure_download()
+        .Fade(id) => a.toasts.retain({ t => t.id != id })
+        .Show(w) => a.show(w)
+        .Hide(w) => a.hide(w)
+        .Cancel => if a.settings.menu is .Some(_) { a.settings.menu = .None } else { a.dialog = .None }
+        .Ask(r) => a.ask(r, mut c)
+        .Home => {
+            a.page = .Library
+            a.query = ""
+            a.hits = []
+            if a.selected.is_empty() { a.select_newest() }
+        }
+        .Search(q) => { a.query = q; a.run_search() }
+        .OpenHit(i) => {
+            let (id, at) = (a.hits[i].meeting_id.clone(), a.hits[i].start_ms)
+            a.select(id)
+            a.tab = .Transcript
+            a.position = at
+            if a.detail is .Some(d) { a.current = d.segments.find_index({ s => s.start_ms == at }) }
+            a.follow = a.current
+        }
+        .Select(id) => a.select(id)
+        .Go(p) => {
+            a.page = p
+            if p == .Settings { a.reload_voices() }
+        }
+        .Tab(t) => a.tab = t
+        .TogglePlay => {
+            if a.playing { return a.pause() }
+            let at = a.position
+            let r = try a.play_from(at)
+            a.report(r, mut c)
+        }
+        .PlayFrom { ms, segment } => {
+            a.current = segment
+            let r = try a.play_from(ms)
+            a.report(r, mut c)
+        }
+        .Export => { let r = try a.export_all(mut c); a.report(r, mut c) }
+        .Video => if a.detail is .Some(d) { let r = try open_video(d.meeting.video_path(), a.position); a.report(r, mut c) }
+        .Folder => if a.detail is .Some(d) { let r = try open_folder(d.meeting.dir); a.report(r, mut c) }
+        .Open(d) => a.open_dialog(move d, mut c)
+        .Edit(s) => a.edit = s
+        .Accept => { let r = try a.accept(mut c); a.report(r, mut c) }
+        .Set(s) => if a.settings.set(move s) { a.say("La próxima grabación preguntará qué capturar.", mut c) }
+        .Save => {
+            let r = try a.settings.save()
+            if r is .Ok(_) {
+                a.say("Ajustes guardados", mut c)
+                if a.asks.dial() { let _ = actas.Socket.send(a.asks.fd, "${std.json.encode(actas.Request.ReloadConfig)}\n") }
+            }
+            a.report(r, mut c)
+        }
+    }
+}

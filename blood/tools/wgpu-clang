@@ -1,0 +1,9 @@
+#!/bin/sh
+# Include the Wayland backend only in ui's Linux shell, leaving the locked package untouched.
+prefix="${0%/bin/*}"
+wgpu="${WGPU:-$prefix}"
+case " $* " in
+  *"/linux/shell_linux.c "*) set -- -I/usr/include/pixman-1 -include "$prefix/include/actas-shm.h" "$@" ;;
+  *" -Wl,--gc-sections "*) if command -v ld.lld >/dev/null; then set -- -fuse-ld=lld "$@"; fi ;;
+esac
+exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$wgpu/lib" -Wl,-rpath,"$wgpu/lib" "$@"

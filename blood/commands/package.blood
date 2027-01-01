@@ -1,0 +1,8 @@
+/// The commands used by Noctalia only need the library and the daemon socket.
+Package {
+    name: "commands"
+    caps: [.Env, .Fs, .Clock, .Net, .Stdio, .Process]
+    deps: [
+        Dep { name: "actas", source: .Path { path: "../core" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio], allow_ffi: true },
+    ]
+}

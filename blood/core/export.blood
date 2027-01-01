@@ -1,0 +1,91 @@
+/// Transcript exports: Markdown, plain text, SRT and JSON.
+namespace actas
+
+@derive(Copy, Eq)
+pub enum Format { Markdown, Text, Srt, Json }
+
+pub const FORMATS: [Format; 4] = [.Markdown, .Text, .Srt, .Json]
+
+pub fn Format.extension(f: Format) -> str { match f { .Markdown => "md", .Text => "txt", .Srt => "srt", .Json => "json" } }
+
+@derive(std.Json)
+pub struct Transcript { pub meeting: Meeting, pub speakers: Vec<Speaker>, pub segments: Vec<Segment>, pub marks: Vec<Mark> }
+
+pub fn Transcript.speaker(t: Transcript, id: Option<i64>) -> str {
+    if id is .Some(want) {
+        for s in t.speakers { if s.id == want { return s.display_name().to_owned() } }
+    }
+    "?"
+}
+
+pub fn Transcript.render(t: Transcript, format: Format) -> str needs { std.sys.Clock } {
+    match format {
+        .Markdown => markdown(t)
+        .Text => plain(t)
+        .Srt => srt(t)
+        .Json => {
+            let json = std.json.encode(t)
+            try { std.json.format_pretty(json)? } catch { std.json.Bad { .. } => json }
+        }
+    }
+}
+
+priv fn markdown(t: Transcript) -> str needs { std.sys.Clock } {
+    let m = t.meeting.clone()
+    let out = "# ${m.title}\n\n- Fecha: ${local_time(m.started_at, "%Y-%m-%d %H:%M")}\n- Duración: ${fmt_ms(m.duration_ms)}\n"
+    if m.platform is .Some(p) { out.push("- Plataforma: $p\n") }
+    if t.speakers.len() > 0 {
+        let people: Vec<str> = [s.display_name().to_owned() for s in t.speakers]
+        out.push("- Participantes: ${std.text.join(people, ", ")}\n")
+    }
+    if t.marks.len() > 0 {
+        out.push("\n## Marcas\n\n")
+        for mk in t.marks { out.push("- `${fmt_ms(mk.at_ms)}` ${mk.label}\n") }
+    }
+    out.push("\n## Transcripción\n\n")
+    for i in 0..t.segments.len() {
+        let seg = t.segments[i].clone()
+        if i == 0 || t.segments[i - 1].speaker_id != seg.speaker_id {
+            out.push("\n**${t.speaker(seg.speaker_id)}** `${fmt_ms(seg.start_ms)}`\n\n")
+        }
+        out.push("${seg.text.trim()}\n")
+    }
+    out
+}
+
+priv fn plain(t: Transcript) -> str {
+    let out = ""
+    for seg in t.segments { out.push("[${fmt_ms(seg.start_ms)}] ${t.speaker(seg.speaker_id)}: ${seg.text.trim()}\n") }
+    out
+}
+
+priv fn padded(n: i64, width: u64) -> str {
+    let s = "$n"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+priv fn srt_time(ms: i64) -> str {
+    let ms = std.num.max(ms, 0)
+    "${padded(ms / 3_600_000, 2)}:${padded(ms / 60_000 % 60, 2)}:${padded(ms / 1000 % 60, 2)},${padded(ms % 1000, 3)}"
+}
+
+priv fn srt(t: Transcript) -> str {
+    let out = ""
+    for i in 0..t.segments.len() {
+        let seg = t.segments[i].clone()
+        out.push("${i + 1}\n${srt_time(seg.start_ms)} --> ${srt_time(seg.end_ms)}\n${t.speaker(seg.speaker_id)}: ${seg.text.trim()}\n\n")
+    }
+    out
+}
+
+pub fn load_transcript(db: Db, id: str) -> Option<Transcript> needs { Sqlite } fails { Err } {
+    let .Some(meeting) = db.meeting(id)? else { return .None }
+    .Some(Transcript { meeting: move meeting, speakers: db.speakers(id)?, segments: db.segments(id)?, marks: db.marks(id)? })
+}
+
+/// Writes `transcript.md` next to the recording (what Codex reads). Called after transcribing and
+/// after renaming a meeting or a speaker.
+pub fn write_transcript_md(db: Db, id: str) needs { Sqlite, std.sys.Clock, std.sys.Fs } fails { Err } {
+    if load_transcript(db, id)? is .Some(t) { write_file("${t.meeting.dir}/transcript.md", t.render(.Markdown))? }
+}

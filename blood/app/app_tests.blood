@@ -1,0 +1,129 @@
+/// What the windows compute before drawing. The Rust version had no tests for its interface.
+namespace app
+
+test "theme colours are read in both notations" {
+    assert hex("#cba6f7") == .Some(0xcba6f7)
+    assert hex(" rgb(1e1e2e) ") == .Some(0x1e1e2e)
+    assert hex("#fff") == .None
+    assert hex("violet") == .None
+}
+
+test "the Noctalia template sets what it names and keeps the rest" {
+    let s = scheme_of_template("{\"surface\":\"#101112\",\"primary\":\"#abcdef\",\"other\":1}") ?? Scheme.mocha()
+    assert s.surface == 0x101112 && s.primary == 0xabcdef
+    assert s.error == Scheme.mocha().error
+    assert scheme_of_template("not json") == .None
+}
+
+test "the Hyprland colours work without the template" {
+    let s = scheme_of_hyprland("-- Noctalia\nlocal primary = \"rgb(a1b2c3)\"\nlocal surface = \"rgb(010203)\"\nhl.config({})\n") ?? Scheme.mocha()
+    assert s.primary == 0xa1b2c3 && s.surface == 0x010203
+    assert scheme_of_hyprland("local primary = \"rgb(a1b2c3)\"") == .None
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.004 }
+
+test "glass mixes like the rest of the desktop" {
+    // On the screen, a premultiplied pixel must hold `surface * opacity` in encoded values.
+    let p = Scheme { surface: 0x808080, glass: true, ..Scheme.mocha() }.palette()
+    let shown = ui.linear_to_srgb_u8(p.panel.r * p.panel.a).to_f32() / 255.0
+    assert near(shown, 0.502 * 0.82)
+    assert p.panel.a == 0.82 && p.bg.a > 0.96
+    let solid = Scheme { surface: 0x808080, ..Scheme.mocha() }.palette()
+    assert solid.bg.a == 1.0 && solid.panel.a == 1.0
+    // 20 % of white over black is 51 of 255.
+    let q = Scheme { surface: 0, ..Scheme.mocha() }.palette().tint(ui.Color.from_rgb(0xffffff, 1.0), 0.2)
+    assert ui.linear_to_srgb_u8(q.r * q.a) == 51
+}
+
+test "meetings are grouped by how long ago they were" {
+    let today = std.time.Date { year: 2026, month: 12, day: 31 } // a Thursday
+    assert day_group(today, today) == "Hoy"
+    assert day_group(std.time.Date { year: 2026, month: 12, day: 30 }, today) == "Ayer"
+    assert day_group(std.time.Date { year: 2026, month: 12, day: 28 }, today) == "Esta semana"
+    assert day_group(std.time.Date { year: 2026, month: 12, day: 27 }, today) == "Este mes"
+    assert day_group(std.time.Date { year: 2026, month: 11, day: 30 }, today) == "Anteriores"
+}
+
+test "a meter rises fast, falls slowly and comes to rest" {
+    let n = Needle { to: 1.0 }
+    for _ in 0..4 { n.step() }
+    assert n.at > 0.9
+    n.to = 0.0
+    for _ in 0..4 { n.step() }
+    assert n.at > 0.5 && !n.still()
+    for _ in 0..60 { n.step() }
+    assert n.still() && n.at == 0.0
+}
+
+priv fn said(who: i64, from: i64, to: i64) -> actas.Segment { actas.Segment { id: from, speaker_id: .Some(who), start_ms: from, end_ms: to, text: "x" } }
+
+test "the segment that plays at a moment, and none in a long silence" {
+    let all = [said(1, 0, 900), said(1, 1000, 2000), said(2, 5000, 6000)]
+    assert segment_at(all, 0) == .Some(0)
+    assert segment_at(all, 1700) == .Some(1)
+    assert segment_at(all, 2700) == .Some(1)
+    assert segment_at(all, 4999) == .None
+    assert segment_at([], 10) == .None
+}
+
+test "consecutive segments of a speaker make one turn when the gap cannot be seen" {
+    let d = actas.Transcript {
+        meeting: actas.Meeting { id: "m", title: "M", started_at: 0, dir: "/r/m" },
+        speakers: [actas.Speaker { id: 1, track: "mic", label: "Yo" }, actas.Speaker { id: 2, track: "system", label: "Hablante 1", color: 1 }],
+        segments: [said(1, 0, 1000), said(1, 1050, 2000), said(2, 2000, 3000), said(1, 3000, 4000), said(1, 9000, 9500), said(7, 9600, 9700)],
+        marks: [],
+    }
+    assert turns(d, 100.0) == [(0, 0, 2000), (1, 2000, 3000), (0, 3000, 4000), (0, 9000, 9500)]
+}
+
+test "a speaker says how it was recognised" {
+    let s = actas.Speaker { id: 1, track: "system", label: "Hablante 1" }
+    assert describe_voice(s) == "habló muy poco para reconocerla"
+    s.has_embedding = true
+    assert describe_voice(s) == "voz desconocida"
+    s.voice_id = .Some(3)
+    assert describe_voice(s) == "voz guardada"
+    s.similarity = .Some(0.8213)
+    assert describe_voice(s) == "voz reconocida · 0.82"
+    assert describe_voice(actas.Speaker { id: 2, track: "mic", label: "Yo" }) == "tu micrófono"
+}
+
+test "sizes and percentages" {
+    assert human_bytes(512_000_000).contains("MB")
+    assert human_bytes(2_500_000_000).contains("GB")
+    assert commands.percent(0.456) == "46 %"
+    assert commands.percent(7.0) == "100 %"
+}
+
+test "a command keeps its quoted arguments" {
+    let words: Vec<str> = ["kitty", "--title", "Actas · Codex"]
+    assert command_line(words) == "kitty --title \"Actas · Codex\""
+    assert command_words(command_line(words)) == words
+    assert command_words("  foot   -e ") == ["foot", "-e"]
+}
+
+test "the Codex command carries the title and the transcript" {
+    let s = actas.Summary { prompt: "Resume «{title}» de {transcript}", ..actas.Summary {} }
+    let c = codex_command(s, "Semanal", "/r/transcript.md")
+    assert c[0] == "kitty"
+    assert c[c.len() - 1] == "Resume «Semanal» de /r/transcript.md"
+}
+
+test "saving without changes keeps the configuration" {
+    provide { std.sys.Host } {
+        let s = Settings.load(actas.Config {})
+        s.collect()
+        assert s.cfg == actas.Config {}
+        s.texts[0] = " Zoom, ,teams "
+        s.collect()
+        assert s.cfg.detection.apps == ["zoom", "teams"]
+    }
+}
+
+test "the models are looked for where the configuration says" {
+    let t = actas.Transcription { asr_model: "/m/parakeet", diarization_model: "/m/d.onnx", embedding_model: "/m/e.onnx", ..actas.Transcription {} }
+    let files = commands.model_files(t)
+    assert files.len() == 6
+    for f in files { assert f.url.starts_with("https://") && f.dest.starts_with("/m/") && f.mb > 0 }
+}

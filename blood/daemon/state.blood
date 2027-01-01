@@ -1,0 +1,527 @@
+/// Daemon state and commands. Every entry point (IPC, tray, notifications, detector) goes through
+/// `Daemon`, which lives on the main thread.
+namespace daemon
+
+pub layer Machine = { Gst, actas.Socket, Disk, actas.Sqlite, actas.Host, std.sys.SystemProcess }
+
+pub shareable extern service Disk { fn free(@ptr path: [u8]) -> u64 = "actas_disk_free" }
+
+/// What a notification with buttons is about.
+@derive(Copy, Eq)
+enum Topic { Suggestion, CallEnded }
+
+/// A notification on screen. Its id arrives later than the request.
+struct Notice { serial: u32, id: u32 = 0, topic: Topic, closed: bool = false }
+
+/// The recording in course.
+struct Active { meeting_id: str, title: str, platform: Option<str>, recorder: Recorder, call_ended: bool = false }
+
+/// A recording that waits for the user to choose what to capture.
+struct Starting { title: Option<str>, call: Option<Call>, client: Option<u64> }
+
+/// Commands that a client gives; the answer goes to it when the work is done.
+pub struct Daemon {
+    config: actas.Config
+    titles: actas.Titles
+    places: Places
+    db: actas.Db
+    pub bus: dbus.Bus
+    /// Milliseconds since the start; the main loop keeps it.
+    pub now: i64 = 0
+    rec: Option<Active> = .None
+    starting: Option<Starting> = .None
+    /// Recordings whose files are being closed, and who asked for it.
+    closing: Vec<(str, i64, str, Option<u64>)> = []
+    detector: Detector = Detector {}
+    suggestion: Option<Call> = .None
+    notices: Vec<Notice> = []
+    job: Option<actas.JobStatus> = .None
+    queued: u64 = 0
+    missing: Vec<str> = []
+    tray: Tray = Tray {}
+    /// Lines to send, to one client or to all the subscribers.
+    pub lines: Vec<(Option<u64>, str)> = []
+    /// Clients that show a level meter.
+    pub meters: Vec<u64> = []
+    pub chores: Vec<Chore> = []
+    pub work: Vec<Work> = []
+    pub quitting: bool = false
+}
+
+pub fn Daemon.open(move config: actas.Config, move places: Places) -> Daemon needs { Machine, std.Log } fails { actas.Err } {
+    let db = actas.open_db(places.db)?
+    db.recover_interrupted()?
+    let bus = try { dbus.Bus.connect(places.bus)? } catch {
+        actas.Err { msg } => {
+            std.Log.warn("sin notificaciones ni bandeja: $msg")
+            dbus.no_bus()
+        }
+    }
+    let d = Daemon { titles: actas.Titles.compile(config.detection.title_patterns), missing: engine.missing_models(config.transcription), queued: waiting(db), config: move config, places: move places, db, bus: move bus }
+    d.tray.status = d.status()
+    d.on_wire(try {
+        d.bus.subscribe("type='signal',interface='$NOTIFICATIONS',member='ActionInvoked'")?
+        d.bus.subscribe("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$WATCHER'")?
+        Tray.register(mut d.bus, std.sys.Process.pid())?
+    })
+    d.work.push(.Wake(d.config.clone()))
+    d
+}
+
+/// A bus that fails is given up: the daemon works without it.
+pub fn Daemon.on_wire(mut d: Daemon, r: Result<(), actas.Err>) needs { actas.Socket, std.Log } {
+    if r is .Err(e) && d.bus.fd >= 0 {
+        std.Log.warn("sin notificaciones ni bandeja: ${e.msg}")
+        d.bus.close()
+        d.bus = dbus.no_bus()
+    }
+}
+
+pub fn Daemon.recording(d: Daemon) -> bool { d.rec is .Some(_) }
+
+pub fn Daemon.status(d: Daemon) -> actas.DaemonStatus needs { Machine } {
+    actas.DaemonStatus {
+        recording: match d.rec {
+            .Some(r) => .Some(actas.RecordingStatus {
+                meeting_id: r.meeting_id.clone(), title: r.title.clone(), platform: r.platform.clone(),
+                elapsed_ms: r.recorder.elapsed_ms(), paused: r.recorder.paused, video: r.recorder.has_video(),
+                source: r.recorder.source.clone(), encoder: r.recorder.encoder.clone(),
+                mic_level: r.recorder.mic, system_level: r.recorder.system,
+                bytes_written: r.recorder.bytes_written(), disk_free: Disk.free("${r.recorder.dir}\0"), call_ended: r.call_ended,
+            })
+            .None => .None
+        }
+        suggestion: match d.suggestion {
+            .Some(c) => .Some(actas.Suggestion { app: c.app.clone(), title: c.name(), platform: c.platform.clone() })
+            .None => .None
+        }
+        transcribing: d.job.clone(), queued: d.queued, missing_models: d.missing.clone()
+    }
+}
+
+/// Sends the current status to the subscribers and to the tray.
+pub fn Daemon.emit_status(mut d: Daemon) needs { Machine, std.Log } {
+    let s = d.status()
+    d.lines.push((.None, std.json.encode(actas.Event.Status(s.clone()))))
+    if d.bus.fd >= 0 { d.on_wire(try d.tray.update(mut d.bus, move s)) }
+}
+
+priv fn Daemon.emit_library(mut d: Daemon, id: str) { d.lines.push((.None, std.json.encode(actas.Event.LibraryChanged(id.clone())))) }
+
+/// Answers the client that asked for something, if it was a client.
+priv fn Daemon.answer(mut d: Daemon, client: Option<u64>, r: Result<(), actas.Err>) {
+    if client is .None { return }
+    let line: actas.Response = if r is .Err(e) { .Error { message: e.msg.clone() } } else { .Ok }
+    d.lines.push((client, std.json.encode(line)))
+}
+
+// ---------- notifications ----------
+
+const NOTIFICATIONS: str = "org.freedesktop.Notifications"
+const NOTIFICATIONS_PATH: str = "/org/freedesktop/Notifications"
+
+/// `actions` are `(key, label)` pairs. With a topic of its own it stays until answered.
+priv fn Daemon.notify(mut d: Daemon, summary: str, body: str, actions: [(str, str)], topic: Option<Topic>, resident: bool) needs { actas.Socket, std.Log } {
+    if d.bus.fd < 0 { return }
+    let buttons: Vec<dbus.Val> = []
+    for a in actions {
+        buttons.push(dbus.text(a.0))
+        buttons.push(dbus.text(a.1))
+    }
+    let hints: Vec<dbus.Val> = [dbus.entry("resident", "b", .Bool(resident)), dbus.entry("urgency", "y", .Uint(1)), dbus.entry("category", "s", dbus.text("call"))]
+    let args: Vec<dbus.Val> = [dbus.text("Actas"), .Uint(0), dbus.text("media-record"), dbus.text(summary), dbus.text(body), .List(move buttons), .List(move hints), .Int(if resident { 0 } else { 8000 })]
+    let sent = try d.bus.start(NOTIFICATIONS, NOTIFICATIONS_PATH, NOTIFICATIONS, "Notify", "susssasa{sv}i", move args)
+    match sent {
+        .Ok(serial) => if topic is .Some(topic) { d.notices.push(Notice { serial, topic }) }
+        .Err(e) => d.on_wire(.Err(e.clone()))
+    }
+}
+
+priv fn Daemon.close_notice(mut d: Daemon, id: u32) needs { actas.Socket, std.Log } {
+    let sent = try d.bus.start(NOTIFICATIONS, NOTIFICATIONS_PATH, NOTIFICATIONS, "CloseNotification", "u", [.Uint(id.to_u64())])
+    if sent is .Err(e) { d.on_wire(.Err(e)) }
+}
+
+priv fn Daemon.close_notices(mut d: Daemon, topic: Topic) needs { actas.Socket, std.Log } {
+    let ids: Vec<u32> = []
+    for n in mut d.notices {
+        if n.topic != topic { continue }
+        n.closed = true
+        if n.id != 0 { ids.push(n.id) }
+    }
+    d.notices.retain({ n => !n.closed || n.id == 0 })
+    for id in ids { d.close_notice(id) }
+}
+
+/// A message from the bus: an answer to `Notify`, a pressed button, or a call from the tray host.
+pub fn Daemon.on_message(mut d: Daemon, m: dbus.Message) needs { Machine, std.Log } {
+    match m.kind {
+        .Reply => {
+            let .Some(i) = d.notices.find_index({ n => n.serial == m.reply_to }) else { return }
+            d.notices[i].id = m.body[0].uint().to_u32()
+            if d.notices[i].closed && d.notices.try_remove(i) is .Some(n) { d.close_notice(n.id) }
+        }
+        .Error => {
+            if m.error != "org.freedesktop.DBus.Error.ServiceUnknown" { std.Log.warn("D-Bus: ${m.error}") }
+            d.notices.retain({ n => n.serial != m.reply_to })
+        }
+        .Signal => {
+            if m.member == "ActionInvoked" && m.body.len() == 2 { d.on_button(m.body[0].uint().to_u32(), m.body[1].str()) }
+            // The tray host started again.
+            if m.member == "NameOwnerChanged" && m.body.len() == 3 && m.body[2].str().len() > 0 { d.on_wire(try Tray.register(mut d.bus, std.sys.Process.pid())) }
+        }
+        .Call => {
+            match move try d.tray.on_call(mut d.bus, m) {
+                .Ok(.Some(p)) => d.on_pick(p)
+                .Ok(.None) => {}
+                .Err(e) => d.on_wire(.Err(e.clone()))
+            }
+        }
+    }
+}
+
+priv fn Daemon.on_button(mut d: Daemon, id: u32, key: str) needs { Machine, std.Log } {
+    let .Some(i) = d.notices.find_index({ n => n.id == id }) else { return }
+    let .Some(n) = d.notices.try_remove(i) else { return }
+    let r: Result<(), actas.Err> = match (n.topic, key) {
+        (.Suggestion, "record") => try d.start(.None, false, .None)
+        (.Suggestion, "always") => try d.always_record()
+        (.Suggestion, "dismiss") => .Ok(d.dismiss())
+        (.CallEnded, "stop") => try d.stop(.None)
+        _ => .Ok(())
+    }
+    if r is .Err(e) { std.Log.warn("acción «$key»: ${e.msg}") }
+}
+
+/// Opens the GUI: the `actas` next to this program, or the one in `PATH`. `setsid` leaves it on its
+/// own, so that it outlives the daemon.
+pub fn open_app(args: [str]) needs { std.sys.Process, std.sys.Fs, std.Log } {
+    let cmd = std.sys.command("setsid")
+    std.sys.arg(mut cmd, "-f")
+    try {
+        let own = std.sys.Process.self_path()?
+        let beside = if (try std.path.parent(own)).ok() is .Some(dir) { "$dir/actas" } else { "" }
+        std.sys.arg(mut cmd, if actas.exists(beside) { beside } else { "actas" })
+        for a in args { std.sys.arg(mut cmd, a) }
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        let _ = std.sys.Process.run_status(cmd)?
+    } catch { std.sys.IoError { kind, .. } => std.Log.warn("no pude abrir actas: $kind") }
+}
+
+priv fn Daemon.on_pick(mut d: Daemon, p: Pick) needs { Machine, std.Log } {
+    let r: Result<(), actas.Err> = match p {
+        .Popover => .Ok(open_app(["popover"]))
+        .Open => .Ok(open_app([]))
+        .Toggle => try d.toggle(.None)
+        .Pause => try d.toggle_pause()
+        .Mark => try d.mark(.None)
+        .Stop => try d.stop(.None)
+        .Record => try d.start(.None, false, .None)
+        .RecordScreen => try d.start(.None, true, .None)
+        .Source => try forget_source(d.places.state_dir)
+        .Quit => .Ok(d.shutdown())
+        .Title | .Job | .Line => .Ok(())
+    }
+    if r is .Err(e) { std.Log.warn(e.msg) }
+}
+
+// ---------- recording ----------
+
+priv fn Daemon.start(mut d: Daemon, title: Option<str>, video: bool, client: Option<u64>) needs { Machine, std.Log } fails { actas.Err } {
+    if d.recording() || d.starting is .Some(_) { fail actas.Err { msg: "ya hay una grabación en curso" } }
+    // Defer loading the plugin registry until capture, before asking the portal for a stream.
+    if !Gst.init() { fail actas.Err { msg: "no se pudo iniciar GStreamer" } }
+    d.detector.recording_started()
+    let s = Starting { title: title.clone(), call: if d.suggestion is .Some(_) { d.suggestion.clone() } else { d.detector.current.clone() }, client }
+    d.suggestion = .None
+    d.close_notices(.Suggestion)
+    if video {
+        // `begin` follows when the user has chosen.
+        d.chores.push(.OpenScreen { remember: d.config.capture.remember_source })
+        d.starting = .Some(move s)
+        d.emit_status()
+        return
+    }
+    d.begin(s, .None)?
+}
+
+priv fn Daemon.begin(mut d: Daemon, s: Starting, screen: Option<Screen>) needs { Machine, std.Log } fails { actas.Err } {
+    let r = try d.record(s, screen)
+    if r is .Err(e) { d.notify("No se pudo empezar a grabar", e.msg, [], .None, false) }
+    d.answer(s.client, r)
+    d.emit_status()
+    if r is .Err(e) && s.client is .None { fail e }
+}
+
+priv fn Daemon.record(mut d: Daemon, s: Starting, screen: Option<Screen>) needs { Machine, std.Log } fails { actas.Err } {
+    let now = actas.now_ms()
+    let id = actas.local_time(now, "%Y%m%d-%H%M%S")
+    let dir = "${d.config.storage.recordings_dir}/$id"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, .. } => fail actas.Err { msg: "creando $dir: $kind" } }
+    let (title, platform, app): (Option<str>, Option<str>, Option<str>) = match s.call {
+        .Some(c) => (c.title.clone(), c.platform.clone(), .Some(c.app.clone()))
+        .None => (.None, .None, .None)
+    }
+    if s.title is .Some(t) && t.trim().len() > 0 { title = .Some(t.clone()) }
+    let title = title ?? "Reunión ${actas.local_time(now, "%d/%m %H:%M")}"
+    let (recorder, problem) = Recorder.start(dir, d.config.capture, screen)?
+    let kept = try d.db.create_meeting(actas.Meeting { id: id.clone(), title: title.clone(), platform: platform.clone(), app, started_at: now, dir: dir.clone(), has_video: recorder.has_video() })
+    if kept is .Err(e) {
+        recorder.discard()
+        fail e
+    }
+    std.Log.info("grabando «$title» en $dir")
+    if problem is .Some(why) { d.notify("Se perdió la captura de pantalla", "Sigo grabando el audio. ($why)", [], .None, false) }
+    d.rec = .Some(Active { meeting_id: id.clone(), title, platform, recorder: move recorder })
+    d.emit_library(id)
+}
+
+/// Reads the pipelines and sends the status; for every quarter of a second while recording.
+pub fn Daemon.tick(mut d: Daemon) needs { Machine, std.Log } { if d.poll() { d.emit_status() } }
+
+/// Sends the levels to the clients that draw them.
+pub fn Daemon.emit_levels(mut d: Daemon) needs { Machine, std.Log } {
+    if !d.poll() { return }
+    let .Some(r) = d.rec else { return }
+    let line = std.json.encode(actas.Event.Levels { mic: r.recorder.mic, system: r.recorder.system })
+    for id in d.meters { d.lines.push((.Some(id), line.clone())) }
+}
+
+/// Reads the capture; false when it failed and the recording is over.
+priv fn Daemon.poll(mut d: Daemon) -> bool needs { Machine, std.Log } {
+    if move d.rec is .Some(r) {
+        let fate = r.recorder.poll()
+        if fate is .VideoLost(_) { r.recorder.drop_video() }
+        d.rec = .Some(move r)
+        match fate {
+            .Fine => {}
+            .VideoLost(why) => d.notify("Se perdió la captura de pantalla", "Sigo grabando el audio. ($why)", [], .None, false)
+            .AudioFailed(why) => {
+                std.Log.error("la captura de audio falló: $why")
+                let _ = try d.stop(.None)
+                d.notify("La grabación se detuvo", why, [], .None, false)
+                return false
+            }
+        }
+    } else { d.rec = .None }
+    true
+}
+
+priv fn Daemon.stop(mut d: Daemon, client: Option<u64>) needs { Machine, std.Log } fails { actas.Err } {
+    if move d.rec is .Some(r) {
+        d.rec = .None
+        d.close_notices(.CallEnded)
+        d.closing.push((r.meeting_id.clone(), r.recorder.elapsed_ms(), r.title.clone(), client))
+        d.chores.push(.Finish { meeting_id: r.meeting_id.clone(), dir: r.recorder.dir.clone(), tracks: r.recorder.tracks })
+        d.emit_status()
+    } else {
+        d.rec = .None
+        fail actas.Err { msg: "no hay ninguna grabación en curso" }
+    }
+}
+
+priv fn Daemon.toggle(mut d: Daemon, client: Option<u64>) needs { Machine, std.Log } fails { actas.Err } {
+    if d.recording() { d.stop(client)? } else { d.start(.None, false, client)? }
+}
+
+priv fn Daemon.toggle_pause(mut d: Daemon) needs { Machine, std.Log } fails { actas.Err } {
+    let done: Result<(), actas.Err> = .Err(actas.Err { msg: "no hay ninguna grabación en curso" })
+    if move d.rec is .Some(r) {
+        done = try r.recorder.set_paused(!r.recorder.paused)
+        d.rec = .Some(move r)
+    } else { d.rec = .None }
+    done?
+    d.emit_status()
+}
+
+priv fn Daemon.mark(mut d: Daemon, label: Option<str>) needs { Machine } fails { actas.Err } {
+    let .Some(r) = d.rec else { fail actas.Err { msg: "no hay ninguna grabación en curso" } }
+    let (id, at) = (r.meeting_id.clone(), r.recorder.elapsed_ms())
+    let label = (label ?? "").trim().clone()
+    d.db.add_mark(id, at, if label.len() > 0 { label } else { "Marca ${d.db.marks(id)?.len() + 1}" })?
+    d.emit_library(id)
+}
+
+// ---------- detection ----------
+
+/// What to observe now, if detection is on.
+pub fn Daemon.detection(d: Daemon) -> Option<actas.Detection> {
+    let c = d.config.detection
+    if c.pipewire_mic || c.window_title { .Some(c.clone()) } else { .None }
+}
+
+priv fn Daemon.dismiss(mut d: Daemon) needs { Machine, std.Log } {
+    d.suggestion = .None
+    d.detector.snooze(d.now, d.config.detection)
+    d.close_notices(.Suggestion)
+    d.emit_status()
+}
+
+/// "Siempre": remember the title and record now.
+priv fn Daemon.always_record(mut d: Daemon) needs { Machine, std.Log } fails { actas.Err } {
+    let name: Option<str> = match d.suggestion { .Some(c) => c.name(), .None => .None }
+    if name is .Some(t) && !listed(d.config.detection.auto_record_titles, t) {
+        d.config.detection.auto_record_titles.push(t)
+        actas.save_config(d.config, actas.config_file())?
+    }
+    d.start(.None, false, .None)?
+}
+
+priv fn Daemon.act(mut d: Daemon, a: Action) needs { Machine, std.Log } {
+    match a {
+        .Suggest(c) => {
+            let body = match (c.title, c.raw_title) {
+                (.Some(t), _) => "${c.app} usa el micrófono · «$t»"
+                (.None, .Some(raw)) => "${c.app} usa el micrófono · ventana «$raw»"
+                _ => "${c.app} usa el micrófono"
+            }
+            std.Log.info("llamada detectada: $body")
+            let actions: Vec<(str, str)> = [("record", "● Grabar")]
+            if c.name() is .Some(_) { actions.push(("always", "Siempre con este título")) }
+            actions.push(("dismiss", "Ahora no"))
+            d.suggestion = .Some(c.clone())
+            d.notify(if c.platform is .Some(p) { "Llamada de $p detectada" } else { "Llamada detectada" }, body, actions, .Some(.Suggestion), true)
+            d.emit_status()
+        }
+        .AutoRecord(c) => {
+            std.Log.info("grabación automática en ${c.app}")
+            d.suggestion = .Some(c.clone())
+            let r = try d.start(.None, false, .None)
+            if r is .Err(_) { return }
+            let title = match d.rec { .Some(r) => r.title.clone(), .None => "" }
+            d.notify("Grabando la reunión", "«$title» · regla «grabar siempre»", [("stop", "Detener")], .Some(.CallEnded), false)
+        }
+        .Withdraw => {
+            d.suggestion = .None
+            d.close_notices(.Suggestion)
+            d.emit_status()
+        }
+        .CallEnded => {
+            if move d.rec is .Some(r) {
+                r.call_ended = true
+                d.rec = .Some(move r)
+            } else { d.rec = .None }
+            d.notify("La llamada parece haber terminado", "Nadie usa ya el micrófono desde la app de la reunión.", [("stop", "■ Detener"), ("continue", "Seguir grabando")], .Some(.CallEnded), true)
+            d.emit_status()
+        }
+    }
+}
+
+// ---------- answers from the threads ----------
+
+pub fn Daemon.on_done(mut d: Daemon, move done: Done) needs { Machine, std.Log } {
+    match move done {
+        .Observed(seen) => {
+            let call = call_of(seen, d.titles, d.config.detection)
+            let busy = d.recording() || d.starting is .Some(_)
+            if d.detector.observe(d.now, call, busy, d.config.detection) is .Some(a) { d.act(a) }
+        }
+        .Screen { screen, error } => {
+            let .Some(s) = d.starting.clone() else { return }
+            d.starting = .None
+            if screen is .None {
+                std.Log.warn("sin captura de pantalla: $error")
+                d.notify("Grabo solo el audio", "No se pudo capturar la pantalla: $error", [], .None, false)
+            }
+            let _ = try d.begin(s, screen)
+        }
+        .Finished { meeting_id, error } => {
+            let .Some(i) = d.closing.find_index({ c => c.0 == meeting_id }) else { return }
+            let .Some((id, duration, title, client)) = d.closing.try_remove(i) else { return }
+            let saved = try {
+                if error is .Some(_) { d.db.set_status(id, .Failed, error)? } else { d.db.finish_recording(id, duration, .Queued)? }
+            }
+            if saved is .Ok(_) && error is .None {
+                std.Log.info("«$title» guardada (${actas.fmt_ms(duration)})")
+                d.queued += 1
+                d.work.push(.Wake(d.config.clone()))
+            }
+            d.answer(client, saved)
+            d.emit_library(id)
+            d.emit_status()
+        }
+        .Job { job, queued } => {
+            d.job = job
+            d.queued = queued
+            d.missing = engine.missing_models(d.config.transcription)
+            d.emit_status()
+        }
+        .Library(id) => d.emit_library(id)
+    }
+}
+
+/// True when nothing is left to do before exiting.
+pub fn Daemon.idle(d: Daemon) -> bool { d.closing.len() == 0 }
+
+/// Stops a recording cleanly; the main loop ends when its files are closed.
+pub fn Daemon.shutdown(mut d: Daemon) needs { Machine, std.Log } {
+    if d.recording() { let _ = try d.stop(.None) }
+    d.quitting = true
+}
+
+// ---------- requests ----------
+
+priv fn Daemon.enqueue(mut d: Daemon, id: str) needs { Machine, std.Log } fails { actas.Err } {
+    let .Some(m) = d.db.meeting(id)? else { fail actas.Err { msg: "esa reunión no existe" } }
+    if m.status == .Recording || m.status == .Transcribing { fail actas.Err { msg: "la reunión todavía se está procesando" } }
+    d.db.set_status(id, .Queued, .None)?
+    d.queued += 1
+    d.work.push(.Wake(d.config.clone()))
+    d.emit_library(id)
+    d.emit_status()
+}
+
+priv fn Daemon.reload(mut d: Daemon) needs { Machine, std.Log } fails { actas.Err } {
+    d.config = actas.load_config_from(actas.config_file())?
+    d.titles = actas.Titles.compile(d.config.detection.title_patterns)
+    d.missing = engine.missing_models(d.config.transcription)
+    d.work.push(.Wake(d.config.clone()))
+    d.emit_status()
+}
+
+/// Serves one line of a client. True when the client wants the events from now on.
+pub fn Daemon.on_line(mut d: Daemon, client: u64, line: str) -> bool needs { Machine, std.Log } {
+    let who: Option<u64> = .Some(client)
+    let req = try { std.json.decode<actas.Request>(line)? } catch {
+        std.json.Bad { .. } => {
+            d.answer(who, .Err(actas.Err { msg: "petición inválida" }))
+            return false
+        }
+    }
+    // `start` and `stop` answer on their own when the work is done.
+    let r: Result<bool, actas.Err> = try {
+        match req {
+            .Status => {
+                d.lines.push((who, std.json.encode(actas.Response.Status(d.status()))))
+                false
+            }
+            .Start { title, video } => { d.start(title, video, who)?; false }
+            .AcceptSuggestion { video } => { d.start(.None, video, who)?; false }
+            .Stop => { d.stop(who)?; false }
+            .Toggle => { d.toggle(who)?; false }
+            .TogglePause => { d.toggle_pause()?; true }
+            .Mark { label } => { d.mark(label)?; true }
+            .DismissSuggestion => { d.dismiss(); true }
+            .Transcribe { meeting_id } => { d.enqueue(meeting_id)?; true }
+            .ReloadConfig => { d.reload()?; true }
+            .Quit => { d.shutdown(); true }
+            .Levels(on) => {
+                d.meters.retain({ id => id != client })
+                if on { d.meters.push(client) }
+                true
+            }
+            .Subscribe => {
+                d.answer(who, .Ok(()))
+                d.lines.push((who, std.json.encode(actas.Event.Status(d.status()))))
+                false
+            }
+        }
+    }
+    match move r {
+        .Ok(true) => d.answer(who, .Ok(()))
+        .Ok(false) => {}
+        .Err(e) => d.answer(who, .Err(e.clone()))
+    }
+    req == .Subscribe
+}

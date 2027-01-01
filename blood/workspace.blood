@@ -1,0 +1,5 @@
+/// Actas in Blood: the shared core, the transcription engine, the daemon and the desktop app.
+Workspace {
+    toolchain: "0.0.29"
+    members: ["core", "engine", "daemon", "commands", "launcher", "app"]
+}

@@ -1,0 +1,189 @@
+/// Command line: control of the daemon (used by the Noctalia widget and by scripts), download of
+/// the models, and exports.
+namespace commands
+
+const USAGE: str = r#"actas — grabación y transcripción local de reuniones
+
+Uso:
+  actas                      Abre la ventana principal
+  actas popover              Abre/cierra el panel de grabación
+  actas status [--json]      Estado del demonio
+  actas start [--video] [--title T]
+  actas stop | toggle | pause
+  actas mark [ETIQUETA]
+  actas transcribe ID        Vuelve a transcribir una reunión
+  actas list                 Lista las reuniones
+  actas export ID [md|txt|srt|json]
+  actas models               Estado de los modelos
+  actas models download      Descarga los modelos que falten (única operación con red)
+"#
+
+pub layer Shell = { actas.Sqlite, actas.Socket, actas.Host, std.sys.SystemProcess }
+
+pub fn percent(p: f32) -> str { "${(std.f32.clamp(p, 0.0, 1.0) * 100.0 + 0.5).to_u64()} %" }
+
+/// One line for bar widgets.
+@derive(std.Json)
+struct Bar { state: str, text: str = "", tooltip: str, status: Option<actas.DaemonStatus> = .None }
+
+priv fn bar_of(s: actas.DaemonStatus) -> Bar {
+    let (text, tooltip) = if s.recording is .Some(r) {
+        (actas.fmt_ms(r.elapsed_ms), "${if r.paused { "En pausa" } else { "Grabando" }} «${r.title}»")
+    } else if s.suggestion is .Some(c) {
+        ("¿grabar?", "Llamada detectada (${c.app})${if c.title is .Some(t) { " · «$t»" } else { "" }}")
+    } else if s.transcribing is .Some(j) {
+        (percent(j.progress), "Transcribiendo «${j.title}» · ${j.stage}")
+    } else { ("", "Actas · en espera") }
+    Bar { state: s.state_name(), text, tooltip, status: .Some(s.clone()) }
+}
+
+priv fn status(json: bool) needs { Shell } fails { actas.Err } {
+    let answer = try { actas.request(.Status)? } catch {
+        actas.Err { msg } => {
+            if !json { fail actas.Err { msg } }
+            return actas.print("${std.json.encode(Bar { state: "offline", tooltip: "Actas: $msg" })}\n")
+        }
+    }
+    let .Status(s) = answer else { fail actas.Err { msg: "respuesta inesperada" } }
+    let bar = bar_of(s)
+    if json { return actas.print("${std.json.encode(bar)}\n") }
+    actas.print("${bar.tooltip}${if bar.text.is_empty() { "" } else { " · ${bar.text}" }}\n")
+    if s.queued > 0 { actas.print("${s.queued} reunión(es) en cola\n") }
+    if s.missing_models.len() > 0 { actas.print("Faltan modelos: ejecuta «actas models download»\n") }
+}
+
+priv fn open_library() -> actas.Db needs { Shell } fails { actas.Err } { actas.open_db(actas.db_file())? }
+
+priv fn list() needs { Shell } fails { actas.Err } {
+    let db = open_library()?
+    defer db.close()
+    for m in db.meetings()? {
+        let (state, time) = (m.status.as_str(), actas.fmt_ms(m.duration_ms))
+        actas.print("${m.id}  $state${" ".repeat(12 - state.len())} ${" ".repeat(std.num.max(8, time.len()) - time.len())}$time  ${m.title}\n")
+    }
+}
+
+priv fn export(id: str, extension: str) needs { Shell } fails { actas.Err } {
+    let .Some(i) = actas.FORMATS.find_index({ f => f.extension() == extension }) else { fail actas.Err { msg: "formato desconocido «$extension» (md, txt, srt, json)" } }
+    let db = open_library()?
+    defer db.close()
+    let .Some(t) = actas.load_transcript(db, id)? else { fail actas.Err { msg: "esa reunión no existe" } }
+    actas.print(t.render(actas.FORMATS[i]))
+}
+
+// ---------- models ----------
+
+pub struct ModelFile { pub url: str, pub dest: str, pub mb: u64 }
+
+pub fn model_files(t: actas.Transcription) -> Vec<ModelFile> {
+    let repo = "https://huggingface.co/altunenes/parakeet-rs/resolve/main"
+    let out: Vec<ModelFile> = [
+        ModelFile { url: "$repo/parakeet-tdt-0.6b-v3/$name", dest: "${t.asr_model}/$name", mb }
+        for (name, mb) in [("vocab.txt", 1u64), ("encoder-model.onnx", 4), ("decoder_joint-model.onnx", 73), ("encoder-model.onnx.data", 2477)]
+    ]
+    out.push(ModelFile { url: "$repo/nemotron-3-diarization/nemotron3_diar_v3.onnx", dest: t.diarization_model.clone(), mb: 403 })
+    out.push(ModelFile { url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_CAM%2B%2B.onnx", dest: t.embedding_model.clone(), mb: 30 })
+    out
+}
+
+pub fn missing_files(t: actas.Transcription) -> Vec<ModelFile> needs { std.sys.Fs } {
+    let out: Vec<ModelFile> = []
+    for f in move model_files(t) { if !actas.exists(f.dest) { out.push(move f) } }
+    out
+}
+
+pub fn base_name(path: str) -> str { (try std.path.file_name(path)).ok() ?? "" }
+
+/// Downloads through a `.part` file, so that an interrupted download is not taken for a model.
+priv fn download(f: ModelFile) needs { Shell } fails { actas.Err } {
+    let part = "${f.dest}.part"
+    let cmd = std.sys.command("curl")
+    for a in ["-fL", "--progress-bar", "--create-dirs", "-o", part.clone(), f.url.clone()] { std.sys.arg(mut cmd, a) }
+    cmd.stderr = .Inherit
+    try {
+        if std.sys.Process.run_status(cmd)?.status != .Code(0) { fail actas.Err { msg: "descargando ${f.url}" } }
+        std.sys.Fs.rename(part, f.dest)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail actas.Err { msg: "descargando ${f.url}: $kind" }
+        _ => ?
+    }
+}
+
+priv fn download_models(yes: bool) needs { Shell } fails { actas.Err } {
+    let missing = missing_files(actas.load_config().transcription)
+    if missing.is_empty() { return actas.print("Todos los modelos están descargados.\n") }
+    let total: u64 = 0
+    for f in missing { total += f.mb }
+    actas.print("Se descargarán ${missing.len()} fichero(s), unos $total MB:\n")
+    for f in missing { actas.print("  ${f.dest}  ←  ${f.url}\n") }
+    if !yes {
+        actas.print("Esta es la única operación de Actas que usa la red. ¿Continuar? [s/N] ")
+        let line = std.bytes.Bytes.new()
+        let _ = try std.sys.Stdio.read_in(mut line)
+        let answer = std.text.from_utf8_lossy(line.view_of()).trim().lower()
+        if !["s", "si", "sí", "y", "yes"].any({ a => a == answer }) { return actas.print("Cancelado.\n") }
+    }
+    for f in missing {
+        std.sys.Stdio.eprintln(base_name(f.dest))
+        download(f)?
+    }
+    // Let the daemon pick up queued work.
+    let _ = try actas.request(.ReloadConfig)
+}
+
+/// Tells the resident window process something, if there is one.
+priv fn tell_ui(line: str) -> bool needs { actas.Socket, std.sys.Env } {
+    let fd = actas.Socket.connect("${actas.ui_socket_path()}\0")
+    if fd < 0 { return false }
+    defer actas.Socket.close(fd)
+    line.is_empty() || actas.Socket.send(fd, "$line\n")
+}
+
+priv fn has(args: [str], flag: str) -> bool { args.find_index({ a => a == flag }) is .Some(_) }
+
+priv fn id_of(args: [str]) -> str fails { actas.Err } { if args.len > 1 { args[1].clone() } else { fail actas.Err { msg: "falta el ID" } } }
+
+priv fn run_cli(args: [str]) needs { Shell } fails { actas.Err } {
+    let rest = args[1..]
+    let request: actas.Request = match args[0] {
+        "status" => return status(has(args, "--json"))?
+        "list" => return list()?
+        "export" => return export(id_of(args)?, if rest.len > 1 { rest[1] } else { "md" })?
+        "models" => {
+            if !has(args, "download") {
+                for f in model_files(actas.load_config().transcription) { actas.print("${if actas.exists(f.dest) { "✓" } else { "✗" }} ${f.dest}\n") }
+                return
+            }
+            let result = try download_models(has(args, "--yes"))
+            // The settings page waits for this line.
+            if has(args, "--yes") { let _ = tell_ui(if result is .Err(e) { "download-failed ${e.msg}" } else { "downloaded" }) }
+            return result?
+        }
+        "help" | "--help" | "-h" => return actas.print(USAGE)
+        "start" => {
+            let title: Option<str> = .None
+            if rest.find_index({ a => a == "--title" }) is .Some(i) && i + 1 < rest.len { title = .Some(rest[i + 1].clone()) }
+            .Start { title, video: has(args, "--video") }
+        }
+        "stop" => .Stop
+        "toggle" => .Toggle
+        "pause" => .TogglePause
+        "mark" => .Mark(if rest.len > 0 { .Some(std.text.join(rest.to_vec(), " ")) } else { .None })
+        "transcribe" => .Transcribe(id_of(args)?)
+        other => fail actas.Err { msg: "orden desconocida «$other»\n\n$USAGE" }
+    }
+    let _ = actas.call(request)?
+}
+
+/// Return the requested window only when the resident process is absent.
+pub fn dispatch() -> Option<str> needs { Shell } fails { actas.Err } {
+    let args = std.os.args()
+    let first = if args.len() > 0 { args[0].clone() } else { "" }
+    let line = match first {
+        "" => "main"
+        "popover" => "popover"
+        "--background" => ""
+        _ => { run_cli(args)?; return .None }
+    }
+    if tell_ui(line) { .None } else { .Some(first) }
+}

@@ -1,0 +1,128 @@
+/// Turning timed words into transcript segments: speaker assignment, sentence grouping and removal
+/// of mic echo.
+namespace engine
+
+@derive(Eq)
+pub struct Segment { pub speaker: Option<u64> = .None, pub start_ms: i64, pub end_ms: i64, pub text: str }
+
+/// Gives each word the speaker with the most overlap; words in a gap take the nearest turn, within
+/// one second.
+pub fn assign_speakers(mut words: Vec<Word>, turns: [Turn]) {
+    for i in 0..words.len() {
+        let (start, end) = (words[i].start_ms, words[i].end_ms)
+        let mid = (start + end) / 2
+        let (overlap, distance) = (0i64, 1001i64)
+        let (best, nearest): (Option<u64>, Option<u64>) = (.None, .None)
+        for t in turns {
+            let o = std.num.min(t.end_ms, end) - std.num.max(t.start_ms, start)
+            if o > 0 && o >= overlap {
+                overlap = o
+                best = .Some(t.speaker)
+            }
+            let d = std.num.min((t.start_ms - mid).abs(), (t.end_ms - mid).abs())
+            if d < distance {
+                distance = d
+                nearest = .Some(t.speaker)
+            }
+        }
+        words[i].speaker = if best is .Some(_) { best } else { nearest }
+    }
+}
+
+priv fn only_punctuation(w: str) -> bool {
+    for c in w.chars() { if !(c is '.' | ',' | '!' | '?' | ';' | ':' | ')' | '…') { return false } }
+    w.len() > 0
+}
+
+priv fn ends_sentence(w: str) -> bool { w.ends_with(".") || w.ends_with("?") || w.ends_with("!") || w.ends_with("…") }
+
+/// Drops the punctuation a segment starts with, except the Spanish opening signs. Empty when no
+/// letter or digit is left.
+priv fn clean_start(text: str) -> str {
+    let (out, wordy) = ("", false)
+    for c in text.chars() {
+        let letter = std.text.is_alphanumeric(c)
+        if letter { wordy = true }
+        if out.len() > 0 || letter || c == '¿' || c == '¡' { out.push_char(c) }
+    }
+    if wordy { out } else { "" }
+}
+
+/// Groups words into segments. One ends when the speaker changes, at a pause longer than
+/// `max_gap_ms`, or at the end of a sentence once it lasts `min_len_ms`.
+pub fn group(words: [Word], max_gap_ms: i64, min_len_ms: i64) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    let open = false
+    for w in words {
+        let text = w.text.trim()
+        if text.len() == 0 { continue }
+        let mark = only_punctuation(text)
+        let n = out.len()
+        if open && (mark || (out[n - 1].speaker == w.speaker && w.start_ms - out[n - 1].end_ms <= max_gap_ms)) {
+            if !mark { out[n - 1].text.push(" ") }
+            out[n - 1].text.push(text)
+            out[n - 1].end_ms = std.num.max(out[n - 1].end_ms, w.end_ms)
+        } else {
+            out.push(Segment { speaker: w.speaker, start_ms: w.start_ms, end_ms: w.end_ms, text: text.clone() })
+        }
+        let s = out[out.len() - 1].start_ms
+        open = !(ends_sentence(text) && out[out.len() - 1].end_ms - s >= min_len_ms)
+    }
+    for i in 0..out.len() { out[i].text = clean_start(out[i].text) }
+    // A segment made only of punctuation is left over from dropped words.
+    out.retain { s => s.text.len() > 0 }
+    out
+}
+
+priv fn bare_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in text.split_whitespace() {
+        let bare = ""
+        for c in w.chars() { if std.text.is_alphanumeric(c) { bare.push_char(c) } }
+        if bare.len() > 0 { out.push(bare.lower()) }
+    }
+    out
+}
+
+/// Share of the words of `a` that also appear in `b`.
+priv fn containment(a: str, b: str) -> f32 {
+    let (x, y) = (bare_words(a), bare_words(b))
+    if x.len() == 0 { return 0.0 }
+    x.count({ w => y.contains(w) }).to_f32() / x.len().to_f32()
+}
+
+/// The leak from the speakers arrives 20 dB or more below the original; your own voice is rarely
+/// 10 dB quieter than the others'.
+priv fn is_leak(mic_db: f32, system_db: f32) -> bool { system_db > -45.0 && mic_db < system_db - 10.0 }
+
+/// Whether the mic only hears the speakers between two times.
+pub fn is_echo_by_level(start_ms: i64, end_ms: i64, mic: [f32], system: [f32]) -> bool {
+    let (a, b) = (ms_to_sample(start_ms), ms_to_sample(end_ms))
+    is_leak(rms_db(part(mic, a, b)), rms_db(part(system, a, b)))
+}
+
+/// Mutes the 30 ms mic frames that only carry the leak, so the model never sees the echo: it tends
+/// to drop the real speech that follows a long stretch of quiet echo in the same chunk.
+pub fn suppress_echo(mut mic: Vec<f32>, system: [f32]) {
+    let at: u64 = 0
+    while at < mic.len() {
+        let end = std.num.min(at + FRAME, mic.len())
+        if is_leak(rms_db(part(mic, at, end)), rms_db(part(system, at, at + FRAME))) { for i in at..end { mic[i] = 0.0 } }
+        at = end
+    }
+}
+
+/// Without headphones the mic also picks up the others. Drops the mic segments whose words mostly
+/// repeat what the system track said within a second and a half.
+pub fn drop_echo(mut mic: Vec<Segment>, system: [Segment]) {
+    mic.retain { m =>
+        let around = ""
+        for s in system {
+            if s.start_ms <= m.end_ms + 1500 && s.end_ms + 1500 >= m.start_ms {
+                around.push(" ")
+                around.push(s.text)
+            }
+        }
+        containment(m.text, around) < 0.6
+    }
+}

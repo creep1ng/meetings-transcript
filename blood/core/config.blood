@@ -1,0 +1,220 @@
+/// `~/.config/actas/config.toml`. Every field has a default, so a missing or partial file is
+/// valid. The GUI rewrites the whole file when settings change.
+namespace actas
+
+@derive(Eq, std.Json)
+pub struct Config {
+    pub detection: Detection = Detection {}
+    pub capture: Capture = Capture {}
+    pub transcription: Transcription = Transcription {}
+    pub voices: Voices = Voices {}
+    pub summary: Summary = Summary {}
+    pub storage: Storage = Storage {}
+}
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "kebab-case")
+pub enum OnDetect {
+    /// Send a notification with "Grabar / Con pantalla / Ahora no".
+    Suggest
+    /// Start recording without asking.
+    Record
+    Ignore
+}
+
+@derive(Eq, std.Json)
+pub struct Detection {
+    /// Watch PipeWire for audio capture streams opened by `apps`.
+    pub pipewire_mic: bool = true
+    /// Read Hyprland window titles to recognise and name the meeting.
+    pub window_title: bool = true
+    /// Substrings matched (ignoring case) against the capture stream's binary and name.
+    pub apps: Vec<str> = ["brave", "firefox", "chromium", "chrome", "vivaldi", "zen", "zoom", "teams", "discord", "slack"]
+    pub title_patterns: Vec<TitlePattern> = default_patterns()
+    pub on_detect: OnDetect = .Suggest
+    /// Window titles that always start a recording.
+    pub auto_record_titles: Vec<str> = []
+    /// Apps for which the user chose "No sugerir con esta app".
+    pub muted_apps: Vec<str> = []
+    /// Seconds a capture stream must stay open before it counts as a call.
+    pub debounce_secs: u64 = 5
+    /// After "Ahora no", seconds before suggesting again for the same call.
+    pub snooze_secs: u64 = 600
+    /// Seconds without the call's capture stream before suggesting to stop.
+    pub end_grace_secs: u64 = 45
+}
+
+/// A window-title regex. The named group `title`, if present, becomes the recording title.
+@derive(Eq, std.Json)
+pub struct TitlePattern { pub platform: str, pub regex: str }
+
+pub fn default_patterns() -> Vec<TitlePattern> {
+    [
+        TitlePattern { platform: "Meet", regex: r"^Meet\s*[-–]\s*(?P<title>.+?)(\s+[-–]\s+[^-–]+)?$" },
+        TitlePattern { platform: "Teams", regex: r"^(?P<title>.+?)\s*\|\s*Microsoft Teams" },
+        TitlePattern { platform: "Zoom", regex: r"^Zoom( Meeting| Workplace)?$" },
+        TitlePattern { platform: "Jitsi", regex: r"^(?P<title>.+?)\s*\|\s*Jitsi Meet" },
+    ]
+}
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "kebab-case")
+pub enum VideoEncoder {
+    /// First available of NVENC → VA-API → x264.
+    Auto
+    NvencH264
+    NvencH265
+    NvencAv1
+    VaapiH264
+    X264
+}
+
+pub const ENCODERS: [VideoEncoder; 6] = [.Auto, .NvencH264, .NvencH265, .NvencAv1, .VaapiH264, .X264]
+
+pub fn VideoEncoder.label(e: VideoEncoder) -> str {
+    match e {
+        .Auto => "Automático (NVENC → VA-API → software)"
+        .NvencH264 => "NVENC H.264"
+        .NvencH265 => "NVENC H.265"
+        .NvencAv1 => "NVENC AV1"
+        .VaapiH264 => "VA-API H.264"
+        .X264 => "Software (x264)"
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct Capture {
+    pub encoder: VideoEncoder = .Auto
+    pub fps: u32 = 15
+    /// Reuse the window chosen in the portal dialog (`restore_token`).
+    pub remember_source: bool = true
+    /// PulseAudio/PipeWire source names; empty means the system default.
+    pub mic_device: str = ""
+    pub monitor_device: str = ""
+}
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "kebab-case")
+pub enum Device { Cuda, Cpu }
+
+/// Empty model paths mean the default location, filled in by `load_config`.
+@derive(Eq, std.Json)
+pub struct Transcription {
+    pub device: Device = .Cuda
+    /// Directory with `encoder-model.onnx`, `decoder_joint-model.onnx` and `vocab.txt`.
+    pub asr_model: str = ""
+    pub diarization_model: str = ""
+    pub embedding_model: str = ""
+    /// Unload the models after this many idle seconds to free VRAM.
+    pub unload_after_secs: u64 = 300
+}
+
+@derive(Eq, std.Json)
+pub struct Voices {
+    /// Cosine similarity needed to name a speaker after a saved voice.
+    pub threshold: f32 = 0.75
+}
+
+@derive(Eq, std.Json)
+pub struct Summary {
+    /// Terminal that hosts the interactive Codex session.
+    pub terminal: Vec<str> = ["kitty", "--title", "Actas · Codex"]
+    pub codex: str = "codex"
+    /// First message sent to Codex. `{transcript}` and `{title}` are replaced.
+    pub prompt: str = "Lee la transcripción de la reunión «{title}» en {transcript}. Resúmela (decisiones, acciones con responsable y fecha, temas abiertos) y pregúntame en qué página o base de Notion la guardo antes de escribir nada."
+}
+
+@derive(Eq, std.Json)
+pub struct Storage { pub recordings_dir: str = "" }
+
+pub fn parse_config(text: str) -> Config fails { Err } {
+    let json = std.bytes.Bytes.new()
+    try {
+        toml.json_into(std.bytes.of_str(text), mut json)?
+        std.json.decode_bytes<Config>(json)?
+    } catch {
+        toml.Error { line, msg, .. } => fail Err { msg: "línea $line: $msg" }
+        e => fail Err { msg: "valor inválido: $e" }
+    }
+}
+
+priv fn or_default(mut path: str, fallback: str) { if path.is_empty() { path = fallback.clone() } }
+
+/// Fills the locations that depend on the environment.
+pub fn resolve_config(move c: Config) -> Config needs { std.sys.Env } {
+    let m = models_dir()
+    or_default(mut c.transcription.asr_model, "$m/parakeet-tdt-0.6b-v3")
+    or_default(mut c.transcription.diarization_model, "$m/nemotron3_diar_v3.onnx")
+    or_default(mut c.transcription.embedding_model, "$m/wespeaker_en_voxceleb_CAM++.onnx")
+    or_default(mut c.storage.recordings_dir, "${data_dir()}/recordings")
+    c
+}
+
+pub fn load_config_from(path: str) -> Config needs { std.sys.Env, std.sys.Fs } fails { Err } {
+    if !exists(path) { return resolve_config(Config {}) }
+    let c = try { parse_config(read_file(path)?)? } catch { Err { msg } => fail Err { msg: "$path: $msg" } }
+    resolve_config(move c)
+}
+
+/// Loads the config, falling back to the defaults if the file is broken.
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try { load_config_from(config_file())? } catch {
+        Err { msg } => {
+            std.sys.Stdio.eprintln("config inválida, uso valores por defecto: $msg")
+            resolve_config(Config {})
+        }
+    }
+}
+
+pub fn save_config(c: Config, path: str) needs { std.sys.Fs } fails { Err } { write_file(path, to_toml(c))? }
+
+pub fn to_toml(c: Config) -> str {
+    let out = ""
+    let v = try { std.json.Value.parse(std.json.encode(c))? } catch { std.json.Bad { .. } => .Null }
+    write_table(mut out, v, "")
+    out
+}
+
+priv fn is_table(v: std.json.Value) -> bool { v.is_object() || (v.at_view(0) is .Some(x) && x.is_object()) }
+
+/// Scalars first, then sub-tables, as TOML requires.
+priv fn write_table(mut out: str, v: std.json.Value, path: str) {
+    let .Object { keys, values } = v else { return }
+    for i in 0..keys.len() {
+        if !is_table(values.get(i)) { out.push("${keys.get(i)} = ${values.get(i)}\n") }
+    }
+    for i in 0..keys.len() {
+        let name = if path.is_empty() { keys.get(i).clone() } else { "$path.${keys.get(i)}" }
+        if values.get(i).is_object() {
+            out.push("\n[$name]\n")
+            write_table(mut out, values.get(i), name)
+        } else if is_table(values.get(i)) {
+            for k in 0..values.get(i).len() {
+                out.push("\n[[$name]]\n")
+                if values.get(i).at_view(k) is .Some(item) { write_table(mut out, item, name) }
+            }
+        }
+    }
+}
+
+/// The compiled title patterns.
+pub struct Titles { items: Vec<(str, regex.Matcher)> = [] }
+
+pub fn Titles.compile(patterns: Vec<TitlePattern>) -> Titles needs { std.sys.Stdio } {
+    let t = Titles {}
+    for p in patterns {
+        try { t.items.push((p.platform.clone(), regex.Matcher.compile(p.regex, .{})?)) } catch {
+            regex.Refused { .. } => std.sys.Stdio.eprintln("patrón de título inválido (${p.platform})")
+        }
+    }
+    t
+}
+
+/// The platform and, if the pattern names it, the meeting title.
+pub fn Titles.find(t: Titles, title: str) -> Option<(str, Option<str>)> {
+    for item in t.items {
+        if item.1.captures(title) is .Some(caps) {
+            let name: Option<str> = .None
+            if caps.named("title") is .Some((from, to)) { name = .Some(title[from..to].clone()) }
+            return .Some((item.0.clone(), name))
+        }
+    }
+    .None
+}

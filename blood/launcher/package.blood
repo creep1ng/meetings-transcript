@@ -1,0 +1,10 @@
+/// Lightweight entry point. Only a window request can load the desktop toolkit.
+Package {
+    name: "launcher"
+    caps: [.Env, .Fs, .Clock, .Net, .Stdio, .Process]
+    deps: [
+        Dep { name: "actas", source: .Path { path: "../core" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio], allow_ffi: true },
+        Dep { name: "commands", source: .Path { path: "../commands" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio, .Process] },
+    ]
+    ffi: .Some { value: Ffi { symbols: ["execve"] } }
+}

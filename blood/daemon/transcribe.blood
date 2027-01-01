@@ -1,0 +1,30 @@
+/// Manual check of the pipeline: `transcribe <mic.wav> <system.wav> [cpu]`.
+namespace daemon.transcribe
+
+priv fn run() needs { engine.Fft, engine.Ort, actas.Host, std.Log, std.tasks.Tasks } fails { actas.Err } {
+    let (.Some(mic), .Some(system)) = (std.sys.Env.arg(0), std.sys.Env.arg(1)) else { fail actas.Err { msg: "uso: transcribe <mic.wav> <system.wav> [cpu]" } }
+    let c = actas.resolve_config(actas.Config {}).transcription
+    if std.sys.Env.arg(2) == .Some("cpu") { c.device = .Cpu }
+    let t = std.time.Timer.start()
+    let e = engine.Engine.load(c, engine.find_ort())?
+    defer e.free()
+    actas.print("modelos cargados en ${t.elapsed_ms()} ms\n")
+    let t = std.time.Timer.start()
+    let r = e.transcribe(engine.Job { mic_wav: mic, system_wav: system, threshold: 0.75 }, { p, stage => std.sys.Stdio.eprintln("${(p * 100.0).to_u64()}% $stage") })?
+    actas.print("transcrito en ${t.elapsed_ms()} ms · ${r.model}\n")
+    for s in r.segments {
+        let who = if s.speaker is .Some(i) { r.speakers[i].label } else { "?" }
+        actas.print("[${actas.fmt_ms(s.start_ms)}] $who: ${s.text}\n")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { engine.Fft, engine.Ort, actas.Host, std.Log.Null, std.tasks.PoolTasks } {
+        try { run()?; 0 } catch {
+            actas.Err { msg } => {
+                std.sys.Stdio.eprintln("$msg")
+                1
+            }
+        }
+    }
+}

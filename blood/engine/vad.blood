@@ -1,0 +1,84 @@
+/// Energy-based voice activity and chunking. Each track is cut at silences; the silent stretches
+/// (the mic while you listen) are skipped, which also saves GPU time.
+namespace engine
+
+const FRAME_MS: i64 = 30
+const FRAME: u64 = 480
+/// Longest chunk sent to the model. It accepts minutes, but long chunks that mix loud and quiet
+/// speech lose whole sentences.
+pub const MAX_CHUNK_MS: i64 = 30_000
+/// Regions further apart than this go to separate chunks.
+const MAX_JOIN_GAP_MS: i64 = 1_500
+/// Gaps shorter than this are bridged inside a region.
+const BRIDGE_MS: i64 = 400
+const MIN_SPEECH_MS: i64 = 250
+const PAD_MS: i64 = 200
+
+@derive(Copy, Eq, Show)
+pub struct Region { pub start_ms: i64, pub end_ms: i64 }
+
+pub fn Region.len_ms(r: Region) -> i64 { r.end_ms - r.start_ms }
+
+priv fn rms_db(x: [f32]) -> f32 {
+    if x.len() == 0 { return -120.0 }
+    let sum: f32 = 0.0
+    for v in x { sum += v * v }
+    20.0 * std.f32.max((sum / x.len().to_f32()).sqrt(), 0.000001).log10()
+}
+
+/// The part of `x` between two positions that may lie past its end.
+priv fn part(x: [f32], a: u64, b: u64) -> [f32] from { x } { x[std.num.min(a, x.len())..std.num.min(b, x.len())] }
+
+priv fn frame_db(x: [f32]) -> Vec<f32> { [rms_db(part(x, i * FRAME, (i + 1) * FRAME)) for i in 0..(x.len() + FRAME - 1) / FRAME] }
+
+pub fn speech_regions(samples: [f32]) -> Vec<Region> {
+    let db = frame_db(samples)
+    if db.len() == 0 { return [] }
+    let sorted = db.clone()
+    std.slice.sort_f32(mut sorted)
+    // Noise floor from the quietest frames. In a track that is almost all speech the floor is speech
+    // too, so the threshold is capped.
+    let threshold = std.f32.clamp(sorted[sorted.len() / 10] + 12.0, -50.0, -35.0)
+    let raw: Vec<Region> = []
+    for i in 0..db.len() {
+        if db[i] <= threshold { continue }
+        let start = i.to_i64() * FRAME_MS
+        let n = raw.len()
+        if n > 0 && start - raw[n - 1].end_ms < BRIDGE_MS { raw[n - 1].end_ms = start + FRAME_MS } else { raw.push(Region { start_ms: start, end_ms: start + FRAME_MS }) }
+    }
+    let total = sample_to_ms(samples.len())
+    raw.retain { r => r.len_ms() >= MIN_SPEECH_MS }
+    [Region { start_ms: std.num.max(r.start_ms - PAD_MS, 0), end_ms: std.num.min(r.end_ms + PAD_MS, total) } for r in raw]
+}
+
+/// Groups regions into chunks no longer than `max_ms`, without bridging long pauses. A region longer
+/// than that is split at its quietest frame near the limit.
+pub fn chunks(samples: [f32], regions: [Region], max_ms: i64) -> Vec<Region> {
+    let out: Vec<Region> = []
+    for r in regions {
+        for piece in split_long(samples, r, max_ms) {
+            let n = out.len()
+            if n > 0 && piece.end_ms - out[n - 1].start_ms <= max_ms && piece.start_ms - out[n - 1].end_ms <= MAX_JOIN_GAP_MS {
+                out[n - 1].end_ms = piece.end_ms
+            } else { out.push(piece) }
+        }
+    }
+    out
+}
+
+priv fn split_long(samples: [f32], r: Region, max_ms: i64) -> Vec<Region> {
+    let out: Vec<Region> = []
+    let start = r.start_ms
+    while r.end_ms - start > max_ms {
+        // The last fifth of the window.
+        let from = start + max_ms * 4 / 5
+        let db = frame_db(part(samples, ms_to_sample(from), ms_to_sample(start + max_ms)))
+        let quietest: u64 = 0
+        for i in 0..db.len() { if db[i] < db[quietest] { quietest = i } }
+        let cut = if db.len() == 0 { start + max_ms } else { from + quietest.to_i64() * FRAME_MS }
+        out.push(Region { start_ms: start, end_ms: cut })
+        start = cut
+    }
+    out.push(Region { start_ms: start, end_ms: r.end_ms })
+    out
+}

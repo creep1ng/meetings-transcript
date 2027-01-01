@@ -1,0 +1,28 @@
+/// Sockets as plain descriptors, for programs that wait on many of them at once.
+namespace actas
+
+pub shareable extern service Socket {
+    /// -1 when nobody listens. A leading `@` names an abstract socket.
+    fn connect(@ptr path: [u8]) -> i32 = "actas_sock_connect"
+    fn accept(listener: i32) -> i32 = "actas_sock_accept"
+    /// Bytes read, 0 when nothing arrived in time, -1 when the other side is gone.
+    fn recv(fd: i32, mut dst: [u8], mut passed: i32, timeout_ms: i32) -> i64 = "actas_sock_recv"
+    fn send(fd: i32, src: [u8]) -> bool = "actas_sock_send"
+    fn close(fd: i32) = "actas_sock_close"
+    fn uid() -> u32 = "actas_uid"
+}
+
+/// The socket at `path`, unless another process already answers on it.
+pub fn listen(path: str, busy: str) -> std.os.Fd needs { Socket, std.sys.Fs, std.sys.Unix } fails { Err } {
+    if exists(path) {
+        let fd = Socket.connect("$path\0")
+        if fd >= 0 {
+            Socket.close(fd)
+            fail Err { msg: busy.clone() }
+        }
+    }
+    try {
+        if exists(path) { std.sys.Fs.remove(path)? }
+        std.sys.Unix.listen(path, 16)?
+    } catch { std.sys.IoError { path, kind, .. } => fail Err { msg: "$path: $kind" } }
+}

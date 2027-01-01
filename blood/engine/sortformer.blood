@@ -1,0 +1,217 @@
+/// Speaker diarization with Nemotron 3 Diarization (Sortformer), streamed in chunks of ~27 s. The
+/// model gets each chunk together with a queue of recent frames and a cache of the frames that best
+/// show each speaker, which is how a speaker keeps the same number for the whole meeting.
+namespace engine
+
+const EMB: u64 = 512
+const SPEAKERS: u64 = 8
+/// Mel frames per model frame, and output frames (10 ms) per model frame (80 ms).
+const SUB: u64 = 8
+/// Scores below this probability carry no information.
+const MIN_PROB: f32 = 0.25
+const RECENT_BOOST: f32 = 0.05
+/// Cache slots per speaker that hold silence.
+const SILENT_SLOTS: u64 = 1
+
+/// `speaker` talks between `start_ms` and `end_ms`.
+@derive(Copy, Eq)
+pub struct Turn { pub speaker: u64, pub start_ms: i64, pub end_ms: i64 }
+
+/// Rows of model frames: the embedding of each one and its speaker probabilities.
+priv struct Frames { embs: Vec<f32> = [], probs: Vec<f32> = [] }
+
+priv fn Frames.len(f: Frames) -> u64 { f.embs.len() / EMB }
+
+/// Takes the first `n` frames off.
+priv fn Frames.pop_front(mut f: Frames, n: u64) -> Frames {
+    let head = Frames { embs: f.embs.view_of()[..n * EMB].to_vec(), probs: f.probs.view_of()[..n * SPEAKERS].to_vec() }
+    f.embs.drop_front(n * EMB)
+    f.probs.drop_front(n * SPEAKERS)
+    head
+}
+
+pub struct Sortformer {
+    model: Model
+    bank: MelBank
+    /// Embedding the model learned for silence.
+    silence: Vec<f32>
+    chunk: u64
+    lookahead: u64
+    queue_len: u64
+    cache_len: u64
+    /// Frames moved from the queue to the cache at a time.
+    update: u64
+    cache: Frames = Frames {}
+    /// The cache keeps the probabilities of its first compression on; before that they are stale.
+    compressed: bool = false
+    queue: Frames = Frames {}
+}
+
+priv fn Model.meta(m: Model, key: str) -> str needs { Ort } {
+    let buf: Vec<u8> = Vec.zeroed_u8(65_536)
+    let n = Ort.metadata(m.raw, "$key\0", mut buf)
+    std.text.from_utf8_lossy(buf.view_of()[..n])
+}
+
+pub fn Sortformer.load(path: str, cuda: bool) -> Sortformer needs { Ort } fails { actas.Err } {
+    let model = Model.load(path, cuda, .Diarizer)?
+    let silence: Vec<f32> = []
+    for x in model.meta("learnable_sil_emb").split(",") { if (try std.num.parse_f64(x.trim())).ok() is .Some(v) { silence.push(v.to_f32()) } }
+    if silence.len() != EMB { silence = Vec.filled(EMB, 0.0) }
+    Sortformer {
+        model
+        bank: MelBank.sortformer()
+        silence: move silence
+        chunk: std.num.parse_u64(model.meta("chunk_len")) ?? 340
+        lookahead: std.num.parse_u64(model.meta("right_context")) ?? 40
+        queue_len: std.num.parse_u64(model.meta("fifo_len")) ?? 40
+        cache_len: std.num.parse_u64(model.meta("spkcache_len")) ?? 264
+        update: std.num.parse_u64(model.meta("spkcache_update_period")) ?? 300
+    }
+}
+
+pub fn Sortformer.free(s: Sortformer) needs { Ort } { s.model.free() }
+
+/// Who speaks when.
+pub fn Sortformer.diarize(mut s: Sortformer, audio: [f32]) -> Vec<Turn> needs { Fft, Ort } fails { actas.Err } {
+    if audio.len() == 0 { return [] }
+    s.cache = Frames {}
+    s.queue = Frames {}
+    s.compressed = false
+    let frames = audio.len() / HOP + 1
+    let mel = s.bank.log_mel(audio, frames)?
+    // Only the last block needs padding. Earlier blocks borrow their overlapping frames.
+    mel.append_move(Vec.filled((SUB - frames % SUB) % SUB * MELS, 0.0))
+    let probs: Vec<f32> = []
+    let at: u64 = 0
+    while at < frames {
+        let end = std.num.min(at + (s.chunk + s.lookahead) * SUB, frames)
+        let padded = (end + SUB - 1) / SUB * SUB
+        s.step(mel.view_of()[at * MELS..padded * MELS], end - at, mut probs)?
+        at += s.chunk * SUB
+    }
+    probs.truncate(frames * SPEAKERS)
+    turns(probs, audio.len())
+}
+
+/// Runs one chunk of `len` mel frames and appends its probabilities, every 10 ms, to `out`.
+priv fn Sortformer.step(mut s: Sortformer, mel: [f32], len: u64, mut out: Vec<f32>) needs { Ort } fails { actas.Err } {
+    let steps = (len + SUB - 1) / SUB
+    let (cached, queued) = (s.cache.len(), s.queue.len())
+    let emb = EMB.to_i64()
+    s.model.f32("chunk\0", mel, [1, (steps * SUB).to_i64(), MELS.to_i64()])?
+    s.model.i64("chunk_lengths\0", len.to_i64())?
+    s.model.f32("spkcache\0", s.cache.embs, [1, cached.to_i64(), emb])?
+    s.model.i64("spkcache_lengths\0", cached.to_i64())?
+    s.model.f32("fifo\0", s.queue.embs, [1, queued.to_i64(), emb])?
+    s.model.i64("fifo_lengths\0", queued.to_i64())?
+    s.model.run("preds_diar\0preds_hires\0chunk_pre_encode_embs\0", 3)?
+
+    let keep = std.num.min(s.chunk, steps)
+    let before = cached + queued
+    out.append_move(s.model.read(1, before * SUB * SPEAKERS, keep * SUB * SPEAKERS)?)
+    s.queue.embs.append_move(s.model.read(2, 0, keep * EMB)?)
+    s.queue.probs = s.model.read(0, cached * SPEAKERS, (queued + keep) * SPEAKERS)?
+    let waiting = queued + keep
+    if waiting <= s.queue_len { return }
+
+    let moved = s.queue.pop_front(std.num.min(std.num.max(s.update, waiting - s.queue_len), waiting))
+    if !s.compressed && cached > 0 { s.cache.probs = s.model.read(0, 0, cached * SPEAKERS)? }
+    s.cache.embs.append_copy(moved.embs)
+    s.cache.probs.append_copy(moved.probs)
+    if s.cache.len() > s.cache_len { s.compress() }
+}
+
+/// Keeps the `cache_len` frames that best tell the speakers apart, plus a silent one per speaker.
+priv fn Sortformer.compress(mut s: Sortformer) {
+    let n = s.cache.len()
+    let per_speaker = (s.cache_len / SPEAKERS - SILENT_SLOTS).to_f32()
+    let score = scores(s.cache.probs, n, (per_speaker * 0.5).to_u64())
+    for t in s.cache_len..n { for k in 0..SPEAKERS { score[t * SPEAKERS + k] += RECENT_BOOST } }
+    boost(mut score, n, (per_speaker * 0.75).to_u64(), 2.0)
+    boost(mut score, n, (per_speaker * 1.5).to_u64(), 1.0)
+
+    // Speaker by speaker, each one followed by its silent slots, which always win.
+    let rows = n + SILENT_SLOTS
+    let order: Vec<(u64, f32)> = Vec.with_capacity(rows * SPEAKERS)
+    for k in 0..SPEAKERS {
+        for t in 0..rows { order.push((k * rows + t, if t < n { score[t * SPEAKERS + k] } else { std.f32.INFINITY })) }
+    }
+    order.sort_by { a, b => descending(a.1, b.1) }
+    let picked: Vec<u64> = [if order[i].1 == std.f32.NEG_INFINITY { std.u64.MAX } else { order[i].0 } for i in 0..s.cache_len]
+    picked.sort()
+    let next = Frames {}
+    for i in picked {
+        let t = i % rows
+        if i == std.u64.MAX || t >= n {
+            next.embs.append_copy(s.silence)
+            next.probs.append_move(Vec.filled(SPEAKERS, 0.0))
+        } else {
+            for x in s.cache.embs.view_of()[t * EMB..(t + 1) * EMB] { next.embs.push(x) }
+            for x in s.cache.probs.view_of()[t * SPEAKERS..(t + 1) * SPEAKERS] { next.probs.push(x) }
+        }
+    }
+    s.cache = move next
+    s.compressed = true
+}
+
+priv fn descending(a: f32, b: f32) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+/// How much a frame says about each speaker: high when only that speaker talks, minus infinity when
+/// it does not talk, or when it overlaps others and `enough` clean frames exist.
+priv fn scores(probs: [f32], n: u64, enough: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n * SPEAKERS)
+    let positive: Vec<u64> = Vec.filled(SPEAKERS, 0)
+    for t in 0..n {
+        let p = probs[t * SPEAKERS..(t + 1) * SPEAKERS]
+        let others: f32 = 0.0
+        for x in p { others += std.f32.max(1.0 - x, MIN_PROB).ln() }
+        for k in 0..SPEAKERS {
+            let v = std.f32.max(p[k], MIN_PROB).ln() - std.f32.max(1.0 - p[k], MIN_PROB).ln() + others - (0.5f32).ln()
+            if v > 0.0 { positive[k] += 1 }
+            out.push(v)
+        }
+    }
+    for i in 0..out.len() {
+        if probs[i] <= 0.5 || (out[i] <= 0.0 && positive[i % SPEAKERS] >= enough) { out[i] = std.f32.NEG_INFINITY }
+    }
+    out
+}
+
+/// Raises the `count` best frames of each speaker, so that all of them keep a share of the cache.
+priv fn boost(mut score: Vec<f32>, n: u64, count: u64, factor: f32) {
+    for k in 0..SPEAKERS {
+        let order: Vec<(u64, f32)> = [(t, score[t * SPEAKERS + k]) for t in 0..n]
+        order.sort_by { a, b => descending(a.1, b.1) }
+        for i in 0..std.num.min(count, n) { score[order[i].0 * SPEAKERS + k] -= factor * (0.5f32).ln() }
+    }
+}
+
+/// Runs of frames above 0.5, by start time and speaker.
+priv fn turns(probs: [f32], samples: u64) -> Vec<Turn> {
+    let frames = probs.len() / SPEAKERS
+    let to_sample = 0.08 / SUB.to_f32()
+    let runs: Vec<(u64, u64, u64)> = []
+    for k in 0..SPEAKERS {
+        let start: Option<u64> = .None
+        for t in 0..=frames {
+            let p = if t < frames { probs[t * SPEAKERS + k] } else { 0.0 }
+            if start is .Some(from) {
+                if p < 0.5 {
+                    let (a, b) = ((from.to_f32() * to_sample * RATE.to_f32()).round().to_u64(), (t.to_f32() * to_sample * RATE.to_f32()).round().to_u64())
+                    if std.num.min(b, samples) > a { runs.push((a, k, std.num.min(b, samples))) }
+                    start = .None
+                }
+            } else if p > 0.5 { start = .Some(t) }
+        }
+    }
+    runs.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    [Turn { speaker: r.1, start_ms: sample_to_ms(r.0), end_ms: sample_to_ms(r.2) } for r in runs]
+}
+
+test "speaker runs become turns" {
+    let probs: Vec<f32> = Vec.filled(10 * SPEAKERS, 0.0)
+    for t in 2..6 { probs[t * SPEAKERS + 1] = 0.9 }
+    for t in 4..10 { probs[t * SPEAKERS] = 0.8 }
+    assert turns(probs, 1600) == [Turn { speaker: 1, start_ms: 20, end_ms: 60 }, Turn { speaker: 0, start_ms: 40, end_ms: 100 }]
+}

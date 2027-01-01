@@ -1,0 +1,18 @@
+/// `actasd`: detects calls, records audio and screen, and transcribes locally.
+Package {
+    name: "daemon"
+    caps: [.Env, .Fs, .Clock, .Net, .Stdio, .Process, .Scheduler]
+    deps: [
+        Dep { name: "actas", source: .Path { path: "../core" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio], allow_ffi: true },
+        Dep { name: "engine", source: .Path { path: "../engine" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio, .Scheduler], allow_ffi: true },
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] },
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["actas_*"]
+        linux: Link {
+            c_sources: ["c/gst.c"]
+            c_flags: ["-std=c23", "-O2", "-I/usr/include/gstreamer-1.0", "-I/usr/include/glib-2.0", "-I/usr/lib/glib-2.0/include"]
+            libs: ["gstreamer-1.0", "gobject-2.0", "glib-2.0"]
+        }
+    } }
+}

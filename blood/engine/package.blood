@@ -1,0 +1,14 @@
+/// Local transcription: voice activity, Parakeet TDT, Sortformer diarization and CAM++ voice prints.
+Package {
+    name: "engine"
+    caps: [.Env, .Fs, .Clock, .Net, .Stdio, .Scheduler]
+    deps: [Dep { name: "actas", source: .Path { path: "../core" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio], allow_ffi: true }]
+    ffi: .Some { value: Ffi {
+        symbols: ["actas_ort_*", "gst_fft_f32_*"]
+        linux: Link {
+            c_sources: ["c/ort.c"]
+            libs: ["gstfft-1.0"]
+            c_flags: ["-std=c23", "-O2"]
+        }
+    } }
+}

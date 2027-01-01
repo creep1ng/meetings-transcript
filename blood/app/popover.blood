@@ -1,0 +1,98 @@
+/// Recording panel opened from the bar or the tray (`actas popover`). A second invocation closes it.
+namespace app
+
+const PANEL_W: f32 = 380.0
+const PANEL_H: f32 = 330.0
+const INNER_W: f32 = PANEL_W - 34.0
+
+pub fn human_bytes(b: u64) -> str {
+    if b >= 1_000_000_000 { "${std.text.fmt_f64_fixed(b.to_f64() / 1e9, 1)} GB" } else { "${(b + 500_000) / 1_000_000} MB" }
+}
+
+priv fn quoted(t: Option<str>) -> str { if t is .Some(t) { " · «$t»" } else { "" } }
+
+priv fn row(mut v: ui.View<Msg>, key: str, label: str, p: Palette, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        let st = ink(mut v, p.muted, 13.0)
+        v.text_box("label", label, .Fixed(76.0), .Hug, st)
+        body(mut v)
+    }
+}
+
+priv fn draw_recording(mut v: ui.View<Msg>, a: App, r: actas.RecordingStatus, p: Palette) {
+    v.row("clock", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        dot(mut v, "dot", 10.0, if r.paused { p.muted } else { p.danger })
+        text(mut v, "time", actas.fmt_ms(r.elapsed_ms), p.fg, 24.0, ui.FACE_MONO)
+        if r.paused { text(mut v, "paused", "en pausa", p.warning) }
+        gap(mut v, "gap")
+        pill(mut v, "local", "● 100 % local", p.ok, p)
+    }
+    clipped(mut v, "title", if r.platform is .Some(x) { "${r.title} · $x" } else { r.title.clone() }, INNER_W, p.muted, 14.0, ui.FACE_REGULAR)
+    v.col("facts", ui.Box { gap: 6.0 }) { mut v =>
+        row(mut v, "screen", "Pantalla", p, { mut v =>
+            let s = if r.source is .Some(s) && r.encoder is .Some(e) { "$s · $e" } else { "Solo audio" }
+            clipped(mut v, "value", s, INNER_W - 88.0, p.fg, 13.0, ui.FACE_REGULAR)
+        })
+        row(mut v, "mic", "Micrófono", p, { mut v => meter(mut v, "value", a.mic.at, INNER_W - 88.0, p.ok, p) })
+        row(mut v, "system", "Sistema", p, { mut v => meter(mut v, "value", a.system.at, INNER_W - 88.0, p.ok, p) })
+        row(mut v, "disk", "Disco", p, { mut v => text(mut v, "value", "${human_bytes(r.bytes_written)} · quedan ${human_bytes(r.disk_free)}", p.fg) })
+    }
+    if r.call_ended { text(mut v, "ended", "La llamada parece haber terminado.", p.warning) }
+    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+        button(mut v, "pause", if r.paused { "▶ Reanudar" } else { "❚❚ Pausar" }, .Plain, p, .Ask(.TogglePause))
+        button(mut v, "mark", "⚑ Marca", .Plain, p, .Ask(.Mark(.None)))
+        gap(mut v, "gap")
+        button(mut v, "stop", "■ Detener", .Danger, p, .Ask(.Stop))
+    }
+}
+
+priv fn draw_idle(mut v: ui.View<Msg>, s: actas.DaemonStatus, p: Palette) {
+    if s.suggestion is .Some(c) {
+        text(mut v, "call", if c.platform is .Some(x) { "Llamada de $x detectada" } else { "Llamada detectada" }, p.fg, 18.0)
+        para(mut v, "app", "${c.app} usa el micrófono${quoted(c.title)}", p.muted)
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, "rec", "● Grabar", .Danger, p, .Ask(.AcceptSuggestion(false)))
+            button(mut v, "video", "Con pantalla", .Plain, p, .Ask(.AcceptSuggestion(true)))
+            button(mut v, "dismiss", "Ahora no", .Ghost, p, .Ask(.DismissSuggestion))
+        }
+    } else {
+        v.row("state", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            dot(mut v, "dot", 10.0, p.muted)
+            text(mut v, "text", "Sin grabación", p.fg, 18.0)
+            gap(mut v, "gap")
+            pill(mut v, "local", "● 100 % local", p.ok, p)
+        }
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, "rec", "● Grabar", .Danger, p, .Ask(.Start { title: .None, video: false }))
+            button(mut v, "video", "Con pantalla", .Plain, p, .Ask(.Start { title: .None, video: true }))
+        }
+    }
+    if s.transcribing is .Some(j) {
+        v.col("job", ui.Box { gap: 4.0 }) { mut v =>
+            clipped(mut v, "text", "Transcribiendo «${j.title}» · ${j.stage}", INNER_W, p.muted, 13.0, ui.FACE_REGULAR)
+            meter(mut v, "bar", j.progress, INNER_W, p.primary, p)
+        }
+    } else if s.queued > 0 { text(mut v, "queue", "${s.queued} en cola", p.muted) }
+    if s.missing_models.len() > 0 { para(mut v, "models", "Faltan modelos de transcripción: ábrelos en Actas → Ajustes.", p.warning) }
+}
+
+pub fn draw_popover(a: App, mut v: ui.View<Msg>) {
+    let p = a.p
+    let st = v.style(ui.Style { bg: .Some(p.panel), radius: 12.0, border_w: 1.0, border: .Some(p.border), pad: ui.Insets.all(17.0) })
+    v.col("panel", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Hide(.Popover))
+        if a.status is .Some(s) && !a.offline {
+            if s.recording is .Some(r) { draw_recording(mut v, a, r, p) } else { draw_idle(mut v, s, p) }
+        } else {
+            text(mut v, "off", "Actas no está en marcha", p.fg, 18.0)
+            para(mut v, "how", "Arranca el servicio: systemctl --user start actasd", p.muted)
+        }
+        v.spacer("space", .Fill, .Fill)
+        if !a.panel_error.is_empty() { para(mut v, "error", a.panel_error, p.danger) }
+        v.row("foot", ui.Box {}) { mut v =>
+            button(mut v, "close", "Cerrar", .Ghost, p, .Hide(.Popover))
+            gap(mut v, "gap")
+            button(mut v, "open", "Abrir Actas", .Ghost, p, .Show(.Main))
+        }
+    }
+}

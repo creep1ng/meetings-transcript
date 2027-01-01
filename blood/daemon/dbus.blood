@@ -1,0 +1,374 @@
+/// A small D-Bus client: connection, messages and values. Little endian only, as on every machine
+/// this runs on.
+namespace dbus
+
+/// A value of any D-Bus type. Structs and dictionary entries are both a `Tuple`.
+@derive(Eq)
+pub enum Val { Bool(bool), Uint(u64), Int(i64), Text(str), Bytes(Vec<u8>), List(Vec<Val>), Tuple(Vec<Val>), Var { sig: str, val: Val } }
+
+pub fn text(s: str) -> Val { .Text(s.clone()) }
+/// An entry of an `a{sv}` dictionary.
+pub fn entry(key: str, sig: str, move val: Val) -> Val { .Tuple([text(key), .Var { sig: sig.clone(), val: move val }]) }
+
+pub fn Val.str(v: Val) -> str { match v { .Text(s) => s.clone(), .Var { val, .. } => val.str(), _ => "" } }
+pub fn Val.uint(v: Val) -> u64 { match v { .Uint(n) => n, .Int(n) => n.to_u64(), .Var { val, .. } => val.uint(), _ => 0 } }
+/// Elements of a list, tuple or variant holding one.
+pub fn Val.items(v: Val) -> Vec<Val> { match v { .List(x) | .Tuple(x) => x.clone(), .Var { val, .. } => val.items(), _ => [] } }
+/// The value of a key of an `a{sv}`.
+pub fn Val.get(v: Val, key: str) -> Option<Val> {
+    for e in v.items() {
+        let kv = e.items()
+        if kv.len() == 2 && kv[0].str() == key { return .Some(kv[1].clone()) }
+    }
+    .None
+}
+
+priv fn alignment(sig: u8) -> u64 {
+    match sig { 'y' | 'g' | 'v' => 1, 'n' | 'q' => 2, 'x' | 't' | 'd' | '(' | '{' => 8, _ => 4 }
+}
+
+/// Position after the complete type that starts at `at`.
+priv fn type_end(sig: [u8], at: u64) -> u64 {
+    if at >= sig.len() { return sig.len() }
+    if sig[at] == 'a' { return type_end(sig, at + 1) }
+    if sig[at] != '(' && sig[at] != '{' { return at + 1 }
+    let i = at + 1
+    while i < sig.len() && sig[i] != ')' && sig[i] != '}' { i = type_end(sig, i) }
+    i + 1
+}
+
+priv fn pad(mut out: Vec<u8>, align: u64) { while out.len() % align != 0 { out.push(0) } }
+
+/// Appends `v` as the single type `sig`.
+priv fn encode(mut out: Vec<u8>, sig: [u8], v: Val) {
+    let c = sig[0]
+    pad(mut out, alignment(c))
+    match v {
+        .Bool(b) => out.push_u32_le(if b { 1 } else { 0 })
+        .Uint(n) => if c == 'y' { out.push(n.to_u8()) } else if c == 't' { out.push_u64_le(n) } else { out.push_u32_le(n.to_u32()) }
+        .Int(n) => if c == 'x' { out.push_u64_le(n.to_u64()) } else { out.push_u32_le(n.to_i32().to_u32()) }
+        .Text(s) => {
+            if c == 'g' { out.push(s.len().to_u8()) } else { out.push_u32_le(s.len().to_u32()) }
+            out.push_str(s)
+            out.push(0)
+        }
+        .Bytes(b) => {
+            out.push_u32_le(b.len().to_u32())
+            out.push_bytes(b)
+        }
+        .Var { sig, val } => {
+            encode(mut out, "g", text(sig))
+            encode(mut out, sig, val)
+        }
+        .List(items) => {
+            let at = out.len()
+            out.push_u32_le(0)
+            pad(mut out, alignment(sig[1]))
+            let start = out.len()
+            for x in items { encode(mut out, sig[1..], x) }
+            out.put_u32_le(at, (out.len() - start).to_u32())
+        }
+        .Tuple(fields) => {
+            let i: u64 = 1
+            for x in fields {
+                let end = type_end(sig, i)
+                encode(mut out, sig[i..end], x)
+                i = end
+            }
+        }
+    }
+}
+
+pub fn encode_all(sig: [u8], vals: [Val]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    for v in vals {
+        let end = type_end(sig, i)
+        encode(mut out, sig[i..end], v)
+        i = end
+    }
+    out
+}
+
+/// Reads values off a message. `at` counts from the start of the block, as alignment does.
+priv struct Reader { at: u64 = 0 }
+
+priv fn Reader.take(mut r: Reader, b: [u8], n: u64) -> u64 fails { std.Malformed } {
+    let at = r.at
+    if n > b.len() || at > b.len() - n { fail std.Malformed { at } }
+    r.at = at + n
+    at
+}
+
+priv fn Reader.number(mut r: Reader, b: [u8], size: u64) -> u64 fails { std.Malformed } {
+    r.at = (r.at + size - 1) / size * size
+    let at = r.take(b, size)?
+    let n: u64 = 0
+    for i in 0..size { n |= b[at + i].to_u64() << (i * 8) }
+    n
+}
+
+priv fn Reader.value(mut r: Reader, b: [u8], sig: [u8]) -> Val fails { std.Malformed } {
+    let c = sig[0]
+    match c {
+        'b' => .Bool(r.number(b, 4)? != 0)
+        'i' => .Int(r.number(b, 4)?.to_u32().to_i32().to_i64())
+        'x' => .Int(r.number(b, 8)?.to_i64())
+        's' | 'o' | 'g' => {
+            let n = r.number(b, if c == 'g' { 1 } else { 4 })?
+            let at = r.take(b, n)?
+            let _ = r.take(b, 1)?
+            .Text(std.text.from_utf8_lossy(b[at..at + n]))
+        }
+        'v' => {
+            let inner = r.value(b, "g")?.str()
+            if inner.len() == 0 { fail std.Malformed { at: r.at } }
+            let val = r.value(b, inner)?
+            .Var { sig: inner, val }
+        }
+        'a' => {
+            let n = r.number(b, 4)?
+            let align = alignment(sig[1])
+            r.at = (r.at + align - 1) / align * align
+            let start = r.take(b, n)?
+            if sig[1] == 'y' { return .Bytes(b[start..start + n].to_vec()) }
+            r.at = start
+            let out: Vec<Val> = []
+            while r.at < start + n { out.push(r.value(b, sig[1..])?) }
+            .List(move out)
+        }
+        '(' | '{' => {
+            r.at = (r.at + 7) / 8 * 8
+            let out: Vec<Val> = []
+            let i: u64 = 1
+            while i < sig.len() && sig[i] != ')' && sig[i] != '}' {
+                out.push(r.value(b, sig[i..])?)
+                i = type_end(sig, i)
+            }
+            .Tuple(move out)
+        }
+        _ => .Uint(r.number(b, alignment(c))?)
+    }
+}
+
+pub fn decode_all(sig: [u8], b: [u8]) -> Vec<Val> fails { std.Malformed } {
+    let r = Reader {}
+    let out: Vec<Val> = []
+    let i: u64 = 0
+    while i < sig.len() {
+        out.push(r.value(b, sig[i..])?)
+        i = type_end(sig, i)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Call, Reply, Error, Signal }
+
+pub struct Message {
+    pub kind: Kind
+    /// Of the sender's numbering; `reply_to` is the serial this message answers.
+    pub serial: u32 = 0
+    pub reply_to: u32 = 0
+    pub dest: str = ""
+    pub sender: str = ""
+    pub path: str = ""
+    pub iface: str = ""
+    pub member: str = ""
+    pub error: str = ""
+    pub sig: str = ""
+    pub body: Vec<Val> = []
+}
+
+priv fn field(code: u64, sig: str, move val: Val) -> Val { .Tuple([.Uint(code), .Var { sig: sig.clone(), val: move val }]) }
+
+priv fn Message.encode(m: Message, serial: u32) -> Vec<u8> {
+    let fields: Vec<Val> = []
+    if m.path.len() > 0 { fields.push(field(1, "o", text(m.path))) }
+    if m.iface.len() > 0 { fields.push(field(2, "s", text(m.iface))) }
+    if m.member.len() > 0 { fields.push(field(3, "s", text(m.member))) }
+    if m.error.len() > 0 { fields.push(field(4, "s", text(m.error))) }
+    if m.reply_to != 0 { fields.push(field(5, "u", .Uint(m.reply_to.to_u64()))) }
+    if m.dest.len() > 0 { fields.push(field(6, "s", text(m.dest))) }
+    if m.sig.len() > 0 { fields.push(field(8, "g", text(m.sig))) }
+    let body = encode_all(m.sig, m.body)
+    let kind: u64 = match m.kind { .Call => 1, .Reply => 2, .Error => 3, .Signal => 4 }
+    let out = encode_all("yyyyuua(yv)", [.Uint('l'), .Uint(kind), .Uint(0), .Uint(1), .Uint(body.len()), .Uint(serial.to_u64()), .List(move fields)])
+    pad(mut out, 8)
+    out.push_bytes(body)
+    out
+}
+
+/// The first complete message of `b` and its length.
+priv fn parse(b: [u8]) -> Option<(Message, u64)> fails { std.Malformed } {
+    if b.len() < 16 { return .None }
+    let head = Reader { at: 4 }
+    let body_len = head.number(b, 4)?
+    let _ = head.number(b, 4)?
+    let start = (16 + head.number(b, 4)? + 7) / 8 * 8
+    if b.len() < start + body_len { return .None }
+    let h = decode_all("yyyyuua(yv)", b)?
+    if h[0] != .Uint('l') { fail std.Malformed { at: 0 } }
+    let m = Message { kind: match h[1].uint() { 1 => .Call, 2 => .Reply, 3 => .Error, _ => .Signal }, serial: h[5].uint().to_u32() }
+    for f in h[6].items() {
+        let kv = f.items()
+        match kv[0].uint() {
+            1 => m.path = kv[1].str()
+            2 => m.iface = kv[1].str()
+            3 => m.member = kv[1].str()
+            4 => m.error = kv[1].str()
+            5 => m.reply_to = kv[1].uint().to_u32()
+            6 => m.dest = kv[1].str()
+            7 => m.sender = kv[1].str()
+            8 => m.sig = kv[1].str()
+            _ => {}
+        }
+    }
+    m.body = decode_all(m.sig, b[start..start + body_len])?
+    .Some((move m, start + body_len))
+}
+
+pub struct Bus {
+    pub fd: i32
+    /// This connection's name on the bus.
+    pub name: str = ""
+    /// Last descriptor received, or -1.
+    pub passed: i32 = -1
+    priv serial: u32 = 0
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Messages that arrived while waiting for a reply.
+    priv held: Vec<Message> = []
+}
+
+priv fn lost() -> actas.Err { actas.Err { msg: "se perdió la conexión con D-Bus" } }
+
+/// actas.Socket of an address like `unix:path=/run/user/1000/bus,guid=…`.
+pub fn socket_of(address: str) -> str {
+    for option in address.split(";") {
+        let list = if option.starts_with("unix:") { option[5..].clone() } else { continue }
+        for kv in list.split(",") {
+            if kv.starts_with("path=") { return kv[5..].clone() }
+            if kv.starts_with("abstract=") { return "@${kv[9..]}" }
+        }
+    }
+    ""
+}
+
+/// A bus that is not connected.
+pub fn no_bus() -> Bus { Bus { fd: -1 } }
+
+/// Connects to the bus at `address`.
+pub fn Bus.connect(address: str) -> Bus needs { actas.Socket } fails { actas.Err } {
+    let fd = actas.Socket.connect("${socket_of(address)}\0")
+    if fd < 0 { fail actas.Err { msg: "no hay un bus de sesión en «$address»" } }
+    let b = Bus { fd }
+    errdefer actas.Socket.close(fd)
+    let id: Vec<u8> = []
+    for c in std.bytes.of_str("${actas.Socket.uid()}") { id.push_hex(c.to_u64(), 2, .Lower) }
+    for line in ["\0AUTH EXTERNAL ${std.text.from_utf8_lossy(id)}\r\n", "NEGOTIATE_UNIX_FD\r\n"] {
+        if !actas.Socket.send(fd, line) || !b.fill(2000)? { fail lost() }
+        if b.buf.view_of()[..2] != b"OK" && b.buf.view_of()[..2] != b"AG" { fail actas.Err { msg: "D-Bus rechazó la conexión" } }
+        b.buf.clear()
+    }
+    if !actas.Socket.send(fd, "BEGIN\r\n") { fail lost() }
+    let r = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [])?
+    b.name = r[0].str()
+    b
+}
+
+pub fn Bus.close(b: Bus) needs { actas.Socket } { actas.Socket.close(b.fd) }
+
+/// Reads what has arrived, waiting up to `timeout_ms`; false when nothing did.
+pub fn Bus.fill(mut b: Bus, timeout_ms: i32) -> bool needs { actas.Socket } fails { actas.Err } {
+    let chunk: [u8; 16384] = [0; 16384]
+    let n = actas.Socket.recv(b.fd, mut chunk, mut b.passed, timeout_ms)
+    if n < 0 { fail lost() }
+    b.buf.push_bytes(chunk[..n.to_u64()])
+    n > 0
+}
+
+priv fn Bus.parsed(mut b: Bus) -> Option<Message> fails { actas.Err } {
+    let r = try { parse(b.buf)? } catch { std.Malformed { .. } => fail actas.Err { msg: "mensaje de D-Bus ilegible" } }
+    let .Some((m, n)) = r else { return .None }
+    b.buf.consume(n)
+    .Some(m)
+}
+
+/// The next message that already arrived.
+pub fn Bus.next(mut b: Bus) -> Option<Message> fails { actas.Err } {
+    if b.held.try_remove(0) is .Some(m) { return .Some(m) }
+    b.parsed()?
+}
+
+pub fn Bus.send(mut b: Bus, m: Message) -> u32 needs { actas.Socket } fails { actas.Err } {
+    b.serial += 1
+    if !actas.Socket.send(b.fd, m.encode(b.serial)) { fail lost() }
+    b.serial
+}
+
+/// Sends a call without waiting; returns its serial.
+pub fn Bus.start(mut b: Bus, dest: str, path: str, iface: str, member: str, sig: str, move body: Vec<Val>) -> u32 needs { actas.Socket } fails { actas.Err } {
+    b.send(Message { kind: .Call, dest: dest.clone(), path: path.clone(), iface: iface.clone(), member: member.clone(), sig: sig.clone(), body: move body })?
+}
+
+/// Waits up to `timeout_ms` for a message that `wanted` accepts, and holds the others.
+pub fn Bus.wait(mut b: Bus, timeout_ms: i32, wanted: (Message) -> bool) -> Message needs { actas.Socket } fails { actas.Err } {
+    if b.held.find_index({ m => wanted(m) }) is .Some(i) {
+        if b.held.try_remove(i) is .Some(m) { return m }
+    }
+    loop {
+        while b.parsed()? is .Some(m) {
+            if wanted(m) { return m }
+            b.held.push(move m)
+        }
+        if !b.fill(timeout_ms)? { fail actas.Err { msg: "D-Bus no respondió a tiempo" } }
+    }
+}
+
+/// Calls a method and waits for its reply.
+pub fn Bus.call(mut b: Bus, dest: str, path: str, iface: str, member: str, sig: str, move body: Vec<Val>) -> Vec<Val> needs { actas.Socket } fails { actas.Err } {
+    let serial = b.start(dest, path, iface, member, sig, move body)?
+    let r = b.wait(10_000, { m => m.reply_to == serial })?
+    if r.kind == .Error { fail actas.Err { msg: if r.body.len() > 0 { "$member: ${r.body[0].str()}" } else { "$member: ${r.error}" } } }
+    r.body
+}
+
+pub fn Bus.reply(mut b: Bus, to: Message, sig: str, move body: Vec<Val>) needs { actas.Socket } fails { actas.Err } {
+    let _ = b.send(Message { kind: .Reply, reply_to: to.serial, dest: to.sender.clone(), sig: sig.clone(), body: move body })?
+}
+
+/// Answers that the method, the property or the whole object (`UnknownObject`) does not exist.
+pub fn Bus.refuse(mut b: Bus, to: Message, error: str = "UnknownMethod") needs { actas.Socket } fails { actas.Err } {
+    let _ = b.send(Message { kind: .Error, reply_to: to.serial, dest: to.sender.clone(), error: "org.freedesktop.DBus.Error.$error" })?
+}
+
+pub fn Bus.signal(mut b: Bus, path: str, iface: str, member: str, sig: str, move body: Vec<Val>) needs { actas.Socket } fails { actas.Err } {
+    let _ = b.send(Message { kind: .Signal, path: path.clone(), iface: iface.clone(), member: member.clone(), sig: sig.clone(), body: move body })?
+}
+
+/// Asks the bus for the signals that match `rule`.
+pub fn Bus.subscribe(mut b: Bus, rule: str) needs { actas.Socket } fails { actas.Err } {
+    let _ = b.start("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", [text(rule)])?
+}
+
+test "messages survive the wire" {
+    let body: Vec<Val> = [
+        text("Actas"), .Uint(7), .List([text("record"), text("● Grabar")]),
+        .List([entry("resident", "b", .Bool(true)), entry("urgency", "y", .Uint(1)), entry("size", "(ii)", .Tuple([.Int(-1), .Int(1080)]))]),
+        .Int(-5), .List([.Tuple([.Int(2), .Int(1), .Bytes([1, 2, 3, 4])])]),
+    ]
+    let m = Message { kind: .Call, dest: "org.x", path: "/org/x", iface: "org.x.Y", member: "Go", sig: "suasa{sv}ia(iiay)", body: body.clone() }
+    let wire = m.encode(9)
+    assert parse(wire.view_of()[..wire.len() - 1])? is .None
+    let more = wire.clone()
+    more.push(0)
+    let assert .Some((back, n)) = parse(more)?
+    assert n == wire.len() && back.serial == 9 && back.member == "Go" && back.dest == "org.x"
+    assert back.body == body
+    assert back.body[3].get("urgency") == .Some(.Var { sig: "y", val: .Uint(1) })
+}
+
+test "bus addresses" {
+    assert socket_of("unix:path=/run/user/1000/bus,guid=ab") == "/run/user/1000/bus"
+    assert socket_of("tcp:host=x;unix:abstract=/tmp/dbus") == "@/tmp/dbus"
+}

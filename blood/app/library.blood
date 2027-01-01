@@ -1,0 +1,428 @@
+/// Main window: library, transcript with playback, speakers and marks.
+namespace app
+
+const SIDEBAR_W: f32 = 250.0
+
+/// Where the transcript is, to scroll it from the main loop.
+pub fn transcript_id() -> ui.Id { ui.key("root").child("page").child("body").child("detail").child("transcript") }
+pub fn edit_field() -> ui.Id { ui.key("root").child("dialog").child("center").child("middle").child("panel").child("edit") }
+
+/// Days since 1970 of a local date.
+priv fn day_of(ms: i64) -> std.time.Date needs { std.sys.Clock } {
+    let at = std.time.Timestamp { ns: ms * 1_000_000 }
+    (try { std.time.local(at)? } catch { std.sys.IoError { .. } => std.time.utc(at) }).date
+}
+
+/// Sidebar group of a meeting.
+pub fn day_group(d: std.time.Date, today: std.time.Date) -> str {
+    let (a, b) = (std.time.days_from_civil(d), std.time.days_from_civil(today))
+    // 1970-01-01 was a Thursday; weeks start on Monday.
+    let same_week = std.i64.div_floor(a + 3, 7) == std.i64.div_floor(b + 3, 7)
+    if a >= b { "Hoy" } else if a == b - 1 { "Ayer" } else if same_week { "Esta semana" } else if d.month == today.month && d.year == today.year { "Este mes" } else { "Anteriores" }
+}
+
+/// Text of every meeting in the sidebar that depends on the clock: its group and its date.
+pub fn App.date_meetings(mut a: App) needs { std.sys.Clock } {
+    let today = day_of(actas.now_ms())
+    a.groups = [if m.status == .Queued { "En cola" } else { day_group(day_of(m.started_at), today) } for m in a.meetings]
+    a.dates = [actas.local_time(m.started_at, "%d/%m %H:%M") for m in a.meetings]
+}
+
+priv fn draw_record(a: App, mut v: ui.View<Msg>) {
+    let p = a.p
+    if a.status is .Some(s) && s.recording is .Some(r) {
+        let st = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(p.tint(p.danger, 0.6)), bg: .Some(p.tint(p.danger, 0.12)), pad: ui.Insets { left: 9.0, top: 1.0, right: 1.0, bottom: 1.0 } })
+        return v.row("live", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: st }) { mut v =>
+            dot(mut v, "dot", 10.0, if r.paused { p.muted } else { p.danger })
+            text(mut v, "time", "${if r.paused { "En pausa · " } else { "" }}${actas.fmt_ms(r.elapsed_ms)}", p.danger, 13.0, ui.FACE_MONO)
+            icon_button(mut v, "pause", if r.paused { .Play } else { .Pause }, if r.paused { "Reanudar" } else { "Pausar" }, p, .Ask(.TogglePause))
+            button(mut v, "stop", "■ Detener", .Danger, p, .Ask(.Stop))
+        }
+    }
+    button(mut v, "rec", "● Grabar", .Danger, p, .Ask(.Start { title: .None, video: false }), !a.offline)
+    button(mut v, "rec-video", "Con pantalla", .Ghost, p, .Ask(.Start { title: .None, video: true }), !a.offline)
+}
+
+priv fn draw_bar(a: App, mut v: ui.View<Msg>) {
+    let p = a.p
+    v.row("bar", ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        let home = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(8.0, 4.0), radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.card), pressed_bg: .Some(p.card), color: .Some(p.fg) })
+        v.button_box("home", "Actas", .Hug, .Fixed(BUTTON_H), home, .Home)
+        v.cursor(.Pointer)
+        v.stack("find", ui.Box { h: .Fixed(BUTTON_H), max_w: 520.0 }) { mut v =>
+            field(mut v, "query", "Buscar en todas las transcripciones…", a.query, p, { move s => .Search(s) }, 32.0)
+            v.row("glyphs", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                icon(mut v, "icon", .Find, p.muted)
+                gap(mut v, "gap")
+                if !a.query.is_empty() { icon_button(mut v, "clear", .Close, "Borrar la búsqueda", p, .Search("")) }
+            }
+        }
+        gap(mut v, "gap")
+        draw_record(a, mut v)
+        icon_button(mut v, "settings", .Gear, "Ajustes", p, .Go(if a.page == .Settings { .Library } else { .Settings }), true, a.page == .Settings)
+        icon_button(mut v, "close", .Close, "Cerrar", p, .Hide(.Main))
+    }
+}
+
+/// What the control under the pointer does.
+priv fn hint(mut v: ui.View<Msg>) -> str {
+    let id = v.hovered()
+    if id.is_none() { return "" }
+    let (bar, head) = (ui.key("root").child("page").child("bar"), ui.key("root").child("page").child("body").child("detail").child("head"))
+    for (key, tip) in [
+        ("rec", "Grabar el audio de la reunión"), ("rec-video", "Grabar también la pantalla (abre el selector del portal)"),
+        ("settings", "Ajustes"), ("close", "Cerrar la ventana; el servicio sigue en marcha"),
+    ] { if id == bar.child(key) || id == bar.child(key).child("hit") { return tip.clone() } }
+    for (key, tip) in [
+        ("title", "Renombrar la reunión"), ("codex", "Abre Codex con la transcripción (sale del equipo; siempre pide confirmación)"),
+        ("export", "Guarda Markdown, TXT, SRT y JSON junto a la grabación"), ("video", "Abrir la grabación en el reproductor"),
+        ("folder", "Abrir la carpeta"), ("again", "Volver a transcribir (p. ej. tras guardar voces)"), ("delete", "Borrar"),
+    ] { if id == head.child(key) || id == head.child(key).child("hit") { return tip.clone() } }
+    ""
+}
+
+/// Bottom bar: daemon, models, queue, and the privacy promise.
+priv fn draw_status(a: App, mut v: ui.View<Msg>) {
+    let p = a.p
+    line(mut v, "rule", p)
+    v.row("status", ui.Box { h: .Fixed(25.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        if a.status is .Some(s) && !a.offline {
+            dot(mut v, "dot", 7.0, p.ok)
+            text(mut v, "on", "Servicio activo", p.muted, 12.0)
+            if s.missing_models.len() > 0 { text(mut v, "models", "· Faltan modelos (Ajustes)", p.warning, 12.0) }
+            if s.transcribing is .Some(j) {
+                text(mut v, "job", "· Transcribiendo «${j.title}» ${commands.percent(j.progress)}", p.muted, 12.0)
+                meter(mut v, "bar", j.progress, 80.0, p.primary, p)
+            } else if s.queued > 0 { text(mut v, "queue", "· ${s.queued} en cola", p.muted, 12.0) }
+        } else {
+            dot(mut v, "dot", 7.0, p.warning)
+            text(mut v, "off", "Servicio parado — systemctl --user start actasd", p.muted, 12.0)
+        }
+        gap(mut v, "gap")
+        let tip = hint(mut v)
+        text(mut v, "local", if tip.is_empty() { "Grabación y transcripción en este equipo · sin red" } else { tip }, p.muted, 12.0)
+    }
+}
+
+priv fn draw_group(mut v: ui.View<Msg>, key: str, s: str, p: Palette) {
+    v.row(key, ui.Box { pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 4.0 } }) { mut v => text(mut v, "text", s.upper(), p.muted, 11.5) }
+}
+
+priv fn draw_sidebar(a: App, mut v: ui.View<Msg>) {
+    let p = a.p
+    let inner = SIDEBAR_W - 32.0
+    v.scroll("side", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, gap: 2.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        if !a.query.trim().is_empty() {
+            draw_group(mut v, "count", "${a.hits.len()} resultados", p)
+            for i in 0..a.hits.len() {
+                let h = a.hits[i]
+                let title = if a.meetings.find_index({ m => m.id == h.meeting_id }) is .Some(m) { a.meetings[m].title } else { "" }
+                let st = clickable(mut v, p, false)
+                v.col_at("hit", i, ui.Box { gap: 2.0, style: st }) { mut v =>
+                    v.on_click(.OpenHit(i))
+                    v.cursor(.Pointer)
+                    clipped(mut v, "where", "$title · ${actas.fmt_ms(h.start_ms)}", inner, p.muted, 12.0, ui.FACE_REGULAR)
+                    para(mut v, "text", h.snippet, p.fg)
+                }
+            }
+            return
+        }
+        if a.meetings.is_empty() {
+            v.row("none", ui.Box { pad: ui.Insets.all(12.0) }) { mut v => para(mut v, "text", "Aún no hay grabaciones. Cuando una llamada use el micrófono, Actas te propondrá grabarla.", p.muted) }
+        }
+        for i in 0..a.meetings.len() {
+            let m = a.meetings[i]
+            if i == 0 || a.groups[i] != a.groups[i - 1] { draw_group(mut v, "group $i", a.groups[i], p) }
+            let st = clickable(mut v, p, m.id == a.selected)
+            v.col(m.id, ui.Box { gap: 2.0, style: st }) { mut v =>
+                v.on_click(.Select(m.id.clone()))
+                v.cursor(.Pointer)
+                clipped(mut v, "title", m.title, inner, p.fg, 14.0, ui.FACE_SEMIBOLD)
+                v.row("facts", ui.Box { gap: 5.0 }) { mut v =>
+                    if m.platform is .Some(x) { text(mut v, "platform", x, p.muted, 12.0) }
+                    text(mut v, "date", "${a.dates[i]} · ${actas.fmt_ms(m.duration_ms)} ·", p.muted, 12.0)
+                    let (state, c) = match m.status {
+                        .Recording => ("● grabando", p.danger)
+                        .Queued => ("en cola", p.muted)
+                        .Transcribing => (commands.percent(m.progress), p.primary)
+                        .Failed => ("error", p.danger)
+                        .Done => ("✓", p.muted)
+                    }
+                    text(mut v, "state", state, c, 12.0)
+                }
+            }
+        }
+    }
+}
+
+/// Speaker turns as `(color, start, end)`, joined while what separates them is less than a point.
+pub fn turns(d: actas.Transcript, ms_per_pt: f32) -> Vec<(i64, i64, i64)> {
+    let out: Vec<(i64, i64, i64)> = []
+    for s in d.segments {
+        let .Some(i) = d.speakers.find_index({ x => Option.Some(x.id) == s.speaker_id }) else { continue }
+        let color = d.speakers[i].color
+        let last = out.len()
+        if last > 0 && out[last - 1].0 == color && (s.start_ms - out[last - 1].2).to_f32() < ms_per_pt { out[last - 1].2 = s.end_ms } else { out.push((color, s.start_ms, s.end_ms)) }
+    }
+    out
+}
+
+priv const STROKES: u64 = 250
+
+priv fn draw_timeline(a: App, d: actas.Transcript, w: f32, mut v: ui.View<Msg>) {
+    let p = a.p
+    let last = d.segments.len()
+    let total = std.num.max(std.num.max(d.meeting.duration_ms, if last > 0 { d.segments[last - 1].end_ms } else { 0 }), 1).to_f32()
+    let all = turns(d, total / w)
+    let st = v.style(ui.Style { bg: .Some(p.card), radius: 6.0, clip_children: true })
+    v.stack("timeline", ui.Box { w: .Fixed(w), h: .Fixed(46.0), style: st }) { mut v =>
+        for part in 0..(all.len() + STROKES - 1) / STROKES {
+            v.canvas("turns $part", ui.Size { w, h: 46.0 }) { mut x, _t =>
+                for i in part * STROKES..std.num.min((part + 1) * STROKES, all.len()) {
+                    let (color, start, end) = all[i]
+                    let (y, x0) = (if color == 0 { 13.0f32 } else { 33.0f32 }, start.to_f32() / total * w)
+                    let x1 = std.num.max(end.to_f32() / total * w, x0 + 2.0)
+                    x.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1, y), ui.canvas.StrokeStyle { width: 14.0, ink: p.tint(p.speaker(color), 0.85) })
+                }
+            }
+        }
+        v.canvas("now", ui.Size { w, h: 46.0 }) { mut x, _t =>
+            for m in d.marks {
+                let at = m.at_ms.to_f32() / total * w
+                let flag = ui.canvas.StrokeStyle { width: 1.5, ink: p.warning }
+                x.line(ui.canvas.Pt.new(at, 1.0), ui.canvas.Pt.new(at, 13.0), flag)
+                x.tri_solid(ui.canvas.Pt.new(at, 1.0), ui.canvas.Pt.new(at + 8.0, 4.5), ui.canvas.Pt.new(at, 8.0), p.warning, 0)
+            }
+            let at = std.num.min(a.position.to_f32() / total * w, w - 1.0)
+            x.line(ui.canvas.Pt.new(at, 0.0), ui.canvas.Pt.new(at, 46.0), ui.canvas.StrokeStyle { width: 2.0, ink: p.fg })
+        }
+    }
+}
+
+priv fn draw_banner(a: App, m: actas.Meeting, w: f32, mut v: ui.View<Msg>) {
+    let p = a.p
+    match m.status {
+        .Recording => text(mut v, "banner", "● Grabando…", p.danger)
+        .Queued => {
+            let missing = if a.status is .Some(s) { s.missing_models.len() > 0 } else { false }
+            para(mut v, "banner", if missing { "En cola: faltan los modelos de transcripción (Ajustes → Transcripción)." } else { "En cola para transcribir." }, p.muted)
+        }
+        .Transcribing => v.col("banner", ui.Box { gap: 4.0 }) { mut v =>
+            text(mut v, "stage", "${m.stage ?? "Transcribiendo…"} · ${commands.percent(m.progress)}", p.muted)
+            meter(mut v, "bar", m.progress, w, p.primary, p)
+        }
+        .Failed => v.row("banner", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            para(mut v, "why", "La transcripción falló: ${m.error ?? ""}", p.danger)
+            button(mut v, "retry", "Reintentar", .Plain, p, .Ask(.Transcribe(m.id.clone())))
+        }
+        .Done => {}
+    }
+}
+
+priv fn draw_transcript(a: App, d: actas.Transcript, mut v: ui.View<Msg>) {
+    let p = a.p
+    for i in 0..d.segments.len() {
+        let s = d.segments[i]
+        let st = clickable(mut v, p, a.current == .Some(i))
+        v.row_ix(i, ui.Box { gap: 12.0, style: st }) { mut v =>
+            v.on_click(.PlayFrom { ms: s.start_ms, segment: .Some(i) })
+            v.cursor(.Pointer)
+            let mono = ink(mut v, p.muted, 12.0, ui.FACE_MONO)
+            v.text_box("time", actas.fmt_ms(s.start_ms), .Fixed(52.0), .Hug, mono)
+            v.col("said", ui.Box { gap: 1.0 }) { mut v =>
+                if i == 0 || d.segments[i - 1].speaker_id != s.speaker_id {
+                    let who = d.speakers.find_index({ x => Option.Some(x.id) == s.speaker_id })
+                    text(mut v, "who", if who is .Some(n) { d.speakers[n].display_name().to_owned() } else { "?" }, p.speaker(if who is .Some(n) { d.speakers[n].color } else { 7 }), 12.0, ui.FACE_SEMIBOLD)
+                }
+                para(mut v, "text", s.text, p.fg, 14.0, ui.FACE_REGULAR, 22.0)
+            }
+        }
+    }
+    if d.segments.is_empty() { v.row("none", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => text(mut v, "text", "Todavía no hay transcripción.", p.muted) } }
+}
+
+pub fn describe_voice(s: actas.Speaker) -> str {
+    if s.voice_id is .Some(_) {
+        if s.similarity is .Some(x) && x < 0.999 { return "voz reconocida · ${std.text.fmt_f32_fixed(x, 2)}" }
+        return "voz guardada"
+    }
+    if s.track == "mic" { "tu micrófono" } else if s.has_embedding { "voz desconocida" } else { "habló muy poco para reconocerla" }
+}
+
+priv fn draw_speakers(a: App, d: actas.Transcript, mut v: ui.View<Msg>) {
+    let p = a.p
+    for i in 0..d.speakers.len() {
+        let s = d.speakers[i]
+        let words: u64 = 0
+        for x in d.segments { if x.speaker_id == .Some(s.id) { for _w in x.text.split_whitespace() { words += 1 } } }
+        let st = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(p.border), pad: ui.Insets.all(9.0) })
+        v.row_ix(i, ui.Box { gap: 12.0, align: .Center, style: st }) { mut v =>
+            dot(mut v, "dot", 10.0, p.speaker(s.color))
+            v.col("name", ui.Box { gap: 1.0 }) { mut v =>
+                text(mut v, "name", s.display_name(), p.fg, 14.0, ui.FACE_SEMIBOLD)
+                text(mut v, "facts", "${describe_voice(s)} · $words palabras", p.muted, 12.0)
+            }
+            button(mut v, "rename", "Renombrar", .Ghost, p, .Open(.RenameSpeaker(s.id)))
+            if s.has_embedding { button(mut v, "voice", "Guardar voz", .Plain, p, .Open(.SaveVoice(s.id))) }
+        }
+        v.spacer("after $i", .Fill, .Fixed(6.0))
+    }
+    para(mut v, "note", "«Guardar voz» guarda la huella de ese hablante (solo en este equipo) para reconocerlo en las siguientes reuniones.", p.muted, 12.0)
+}
+
+priv fn draw_marks(a: App, d: actas.Transcript, mut v: ui.View<Msg>) {
+    let p = a.p
+    for i in 0..d.marks.len() {
+        let m = d.marks[i]
+        let st = clickable(mut v, p, false)
+        v.row_ix(i, ui.Box { gap: 12.0, align: .Center, style: st }) { mut v =>
+            v.on_click(.PlayFrom { ms: m.at_ms, segment: segment_at(d.segments, m.at_ms) })
+            v.cursor(.Pointer)
+            text(mut v, "flag", "⚑", p.warning)
+            let mono = ink(mut v, p.muted, 12.0, ui.FACE_MONO)
+            v.text_box("time", actas.fmt_ms(m.at_ms), .Fixed(52.0), .Hug, mono)
+            para(mut v, "label", m.label, p.fg)
+        }
+    }
+    if d.marks.is_empty() { v.row("none", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => text(mut v, "text", "Sin marcas. Añádelas durante la grabación con «⚑ Marca».", p.muted) } }
+}
+
+priv fn draw_detail(a: App, mut v: ui.View<Msg>) {
+    let p = a.p
+    let .Some(d) = a.detail else {
+        return v.row("detail", ui.Box { pad: ui.Insets.all(24.0) }) { mut v => para(mut v, "none", if a.db_error.is_empty() { "Selecciona una reunión." } else { "No se pudo abrir la biblioteca: ${a.db_error}" }, p.muted) }
+    }
+    let m = d.meeting
+    let (done, busy) = (m.status == .Done, m.status == .Recording || m.status == .Transcribing)
+    let w = std.num.max(v.width() - SIDEBAR_W - 1.0 - 32.0, 300.0)
+    v.col("detail", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("head", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            let title = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(p.fg), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+            v.button_box("title", m.title, .Fill, .Fixed(BUTTON_H), title, .Open(.RenameMeeting(m.id.clone())))
+            v.cursor(.Pointer)
+            button(mut v, "codex", "✦ Resumen → Notion", .Plain, p, .Open(.Codex), done)
+            button(mut v, "export", "↓ Exportar", .Plain, p, .Export, done)
+            button(mut v, "video", "Vídeo", .Ghost, p, .Video, a.has_video && !busy)
+            icon_button(mut v, "folder", .Folder, "Abrir carpeta", p, .Folder)
+            icon_button(mut v, "again", .Again, "Volver a transcribir", p, .Ask(.Transcribe(m.id.clone())), !busy)
+            icon_button(mut v, "delete", .Trash, "Borrar", p, .Open(.DeleteMeeting { id: m.id.clone(), title: m.title.clone() }), !busy)
+        }
+        v.row("facts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            text(mut v, "date", "${a.started} · ${actas.fmt_ms(m.duration_ms)}", p.muted)
+            if m.platform is .Some(x) { pill(mut v, "platform", x, p.muted, p) }
+            if m.model is .Some(x) { pill(mut v, "model", x, p.muted, p) }
+            pill(mut v, "people", "${d.speakers.len()} hablantes", p.muted, p)
+            if m.has_video { pill(mut v, "video", "con vídeo", p.muted, p) }
+        }
+        draw_banner(a, m, w, mut v)
+        draw_timeline(a, d, w, mut v)
+        v.row("play", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            icon_button(mut v, "run", if a.playing { .Pause } else { .Play }, if a.playing { "Pausar" } else { "Reproducir" }, p, .TogglePlay, !busy)
+            text(mut v, "time", "${actas.fmt_ms(a.position)} / ${actas.fmt_ms(m.duration_ms)}", p.muted, 13.0, ui.FACE_MONO)
+            gap(mut v, "gap")
+            for i in 0..d.speakers.len() { text(mut v, "who $i", "■ ${d.speakers[i].display_name()}", p.speaker(d.speakers[i].color), 12.0) }
+        }
+        v.col("tabs", ui.Box {}) { mut v =>
+            v.row("row", ui.Box { gap: 4.0 }) { mut v =>
+                for (key, label, tab) in [("transcript", "Transcripción (${d.segments.len()})", Pane.Transcript), ("speakers", "Hablantes", Pane.Speakers), ("marks", "Marcas (${d.marks.len()})", Pane.Marks)] {
+                    let on = a.tab == tab
+                    v.col(key, ui.Box { w: .Hug }) { mut v =>
+                        let st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 5.0), radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.card), color: .Some(if on { p.fg } else { p.muted }) })
+                        v.button_box("label", label, .Hug, .Fixed(BUTTON_H), st, .Tab(tab))
+                        v.cursor(.Pointer)
+                        let mark = v.style(ui.Style { bg: .Some(if on { p.primary } else { ui.Color.clear() }) })
+                        v.rect("mark", ui.Box { h: .Fixed(2.0), style: mark })
+                    }
+                }
+            }
+            line(mut v, "rule", p)
+        }
+        // One scroll per pane, so that each keeps its place.
+        match a.tab {
+            .Transcript => v.scroll("transcript", ui.Box.fill()) { mut v => draw_transcript(a, d, mut v) }
+            .Speakers => v.scroll("speakers", ui.Box.fill()) { mut v => draw_speakers(a, d, mut v) }
+            .Marks => v.scroll("marks", ui.Box.fill()) { mut v => draw_marks(a, d, mut v) }
+        }
+    }
+}
+
+// ---------- dialogs and notices ----------
+
+/// Title, explanation, and the button that accepts.
+priv fn wording(d: Dialog) -> (str, str, str) {
+    match d {
+        .RenameMeeting(_) => ("Renombrar reunión", "", "Guardar")
+        .RenameSpeaker(_) => ("Nombre del hablante (solo en esta reunión)", "", "Guardar")
+        .SaveVoice(_) => ("Guardar voz: se reconocerá en próximas reuniones", "", "Guardar voz")
+        .RenameVoice(_) => ("Renombrar voz", "", "Guardar")
+        .DeleteMeeting { title, .. } => ("¿Borrar «$title»?", "Se borran la grabación, el audio y la transcripción. No se puede deshacer.", "Borrar")
+        .DeleteVoice { name, .. } => ("¿Borrar la voz «$name»?", "Se borra su huella. Las reuniones donde aparecía vuelven a mostrar «Hablante N».", "Borrar")
+        .Codex => ("Resumir con Codex y guardar en Notion", "Se abrirá Codex en una terminal con esta transcripción. El texto saldrá de tu equipo hacia OpenAI y, si lo pides en la conversación, hacia Notion. La grabación y el audio no se envían.", "Abrir Codex")
+        .Download(mb) => ("Descargar modelos", "Se descargarán unos $mb MB desde Hugging Face y GitHub. Es la única operación de Actas que usa la red; tus grabaciones no salen del equipo.", "Descargar")
+    }
+}
+
+priv fn draw_dialog(a: App, d: Dialog, mut v: ui.View<Msg>) {
+    let p = a.p
+    let (title, body, ok) = wording(d)
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.4)) })
+    v.stack("dialog", ui.Box { style: shade, w: .Fill, h: .Fill }) { mut v =>
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.Cancel)
+        v.decorative()
+        v.col("center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed(1.0), .Fill)
+            v.row("middle", ui.Box { justify: .Center }) { mut v =>
+                // Opaque: a translucent card over the dimmed text would be hard to read.
+                let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.solid), border_w: 1.0, border: .Some(p.border), radius: 10.0, pad: ui.Insets.all(20.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.35 })
+                v.col("panel", ui.Box { style: st, w: .Fixed(440.0), gap: 14.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, .Cancel)
+                    v.key(.Enter, ui.Mods {}, .Accept)
+                    para(mut v, "title", title, p.fg, 16.0, ui.FACE_SEMIBOLD)
+                    if body.is_empty() { field(mut v, "edit", "Nombre", a.edit, p, { move s => .Edit(s) }) } else { para(mut v, "body", body, p.muted) }
+                    v.row("actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                        button(mut v, "cancel", "Cancelar", .Plain, p, .Cancel)
+                        button(mut v, "ok", ok, if d is .DeleteMeeting { .. } | .DeleteVoice { .. } { .Danger } else { .Primary }, p, .Accept)
+                    }
+                }
+            }
+            v.spacer("bottom", .Fixed(1.0), .Fill)
+        }
+    }
+}
+
+priv fn draw_toasts(a: App, mut v: ui.View<Msg>) {
+    let p = a.p
+    v.col("toasts", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .End, pad: ui.Insets { left: 0.0, top: 52.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        for t in a.toasts {
+            let st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(p.card), border_w: 1.0, border: .Some(if t.error { p.danger } else { p.border }), radius: 8.0, pad: ui.Insets { left: 14.0, top: 6.0, right: 6.0, bottom: 6.0 }, shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.3 })
+            v.row_ix(t.id, ui.Box { w: .Fixed(380.0), gap: 8.0, align: .Center, style: st }) { mut v =>
+                para(mut v, "text", t.text, if t.error { p.danger } else { p.fg })
+                icon_button(mut v, "close", .Close, "Cerrar el aviso", p, .Fade(t.id))
+            }
+        }
+    }
+}
+
+pub fn draw_main(a: App, mut v: ui.View<Msg>) {
+    let p = a.p
+    let st = v.style(ui.Style { bg: .Some(p.bg), color: .Some(p.fg) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: st }) { mut v =>
+        v.col("page", ui.Box.fill()) { mut v =>
+            draw_bar(a, mut v)
+            line(mut v, "rule", p)
+            v.row("body", ui.Box.fill()) { mut v =>
+                if a.page == .Settings { draw_settings(a, mut v) } else {
+                    draw_sidebar(a, mut v)
+                    let rule = v.style(ui.Style { bg: .Some(p.border) })
+                    v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: rule })
+                    draw_detail(a, mut v)
+                }
+            }
+            draw_status(a, mut v)
+        }
+        if a.toasts.len() > 0 { draw_toasts(a, mut v) }
+        if a.dialog is .Some(d) { draw_dialog(a, d, mut v) }
+    }
+}
