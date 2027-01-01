@@ -9,10 +9,13 @@
 namespace daemon
 
 pub shareable extern service Gst {
+    /// Runs the pipelines in this process from now on; otherwise each one has its own.
     fn init() -> bool = "actas_gst_init"
+    /// The other side of a pipeline that runs in its own process.
+    fn serve() -> i32 = "actas_gst_serve"
     fn has(@ptr element: [u8]) -> bool = "actas_gst_has"
     fn now() -> u64 = "actas_gst_now"
-    fn build(@ptr desc: [u8], base: u64, mut err: [u8], mut err_len: u64) -> u64 = "actas_gst_build"
+    fn build(@ptr desc: [u8], base: u64, pass: i32, mut err: [u8], mut err_len: u64) -> u64 = "actas_gst_build"
     fn play(p: u64, playing: bool) -> bool = "actas_gst_play"
     fn finish(p: u64) = "actas_gst_finish"
     fn free(p: u64) = "actas_gst_free"
@@ -87,16 +90,17 @@ priv fn video_pipeline(dir: str, s: Screen, fps: u32, encoder: str) -> str {
     "pipewiresrc fd=${s.fd} path=${s.node} do-timestamp=true keepalive-time=1000 always-copy=true ! videoconvert ! videorate ! video/x-raw,framerate=$fps/1 ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000 ! $encoder ! queue ! matroskamux ! filesink location=${quote("$dir/video.mkv")}"
 }
 
-priv fn build(desc: str, base: u64) -> u64 needs { Gst } fails { actas.Err } {
+priv fn build(desc: str, base: u64, pass: i32) -> u64 needs { Gst } fails { actas.Err } {
     let err: [u8; 512] = [0; 512]
     let n: u64 = 0
-    let p = Gst.build("$desc\0", base, mut err, mut n)
+    let p = Gst.build("$desc\0", base, pass, mut err, mut n)
     if p == 0 { fail actas.Err { msg: "pipeline inválido: ${std.text.from_utf8_lossy(err[..n])}" } }
     p
 }
 
-priv fn launch(desc: str, base: u64, what: str) -> u64 needs { Gst } fails { actas.Err } {
-    let p = build(desc, base)?
+/// The process of the pipeline inherits the descriptor `pass`, unless it is -1.
+priv fn launch(desc: str, base: u64, pass: i32, what: str) -> u64 needs { Gst } fails { actas.Err } {
+    let p = build(desc, base, pass)?
     if Gst.play(p, true) { return p }
     let (a, b, n) = (0.0f64, 0.0f64, 0u64)
     let err: [u8; 512] = [0; 512]
@@ -109,13 +113,13 @@ priv fn launch(desc: str, base: u64, what: str) -> u64 needs { Gst } fails { act
 /// second value and leaves an audio recording.
 pub fn Recorder.start(dir: str, c: actas.Capture, screen: Option<Screen>) -> (Recorder, Option<str>) needs { Gst, actas.Socket, std.Log } fails { actas.Err } {
     let base = Gst.now()
-    let r = Recorder { dir: dir.clone(), tracks: Tracks { audio: launch(audio_pipeline(dir, c), base, "audio")? } }
+    let r = Recorder { dir: dir.clone(), tracks: Tracks { audio: launch(audio_pipeline(dir, c), base, -1, "audio")? } }
     let .Some(s) = screen else { return (r, .None) }
     r.tracks.screen = s.fd
     r.tracks.session = s.session
     let problem: Option<str> = try {
         let .Some((encoder, label)) = pick_encoder(c.encoder) else { fail actas.Err { msg: "no hay ningún codificador de vídeo disponible" } }
-        r.tracks.video = launch(video_pipeline(dir, s, std.num.clamp(c.fps, 1, 60), encoder), base, "vídeo")?
+        r.tracks.video = launch(video_pipeline(dir, s, std.num.clamp(c.fps, 1, 60), encoder), base, s.fd, "vídeo")?
         r.encoder = .Some(label)
         r.source = .Some(s.label.clone())
         .None

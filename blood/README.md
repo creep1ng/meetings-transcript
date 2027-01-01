@@ -44,6 +44,8 @@ el control de SQLite. El proceso de cálculo atiende la cola y termina tras `unl
 sin trabajo para que Linux libere también la memoria de CUDA. Si se cierra el servicio durante
 una transcripción, la tarea vuelve a la cola al arrancar.
 
+Cada captura usa también un proceso propio, `actasd --capture`, que termina al parar la grabación.
+
 La aplicación y el servicio se conectan por defecto a la biblioteca y a los sockets del usuario.
 Para probarlos con datos sintéticos y directorios aislados,
 sigue el [procedimiento de medición](../docs/blood-benchmark.md#repetir-las-medidas).

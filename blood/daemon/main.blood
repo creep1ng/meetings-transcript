@@ -179,6 +179,7 @@ priv fn run() needs { Runtime, engine.Fft, engine.Ort, std.tasks.Tasks, std.Log 
 pub fn main() -> u8 {
     provide { Runtime, engine.Fft, engine.Ort, std.tasks.PoolTasks, std.Log.Null, log.Stderr(log.Stderr.Config { format: .Text, min_level: .Info }) } {
         if std.sys.Env.arg(0) == .Some("--engine") { return serve_engine() }
+        if std.sys.Env.arg(0) == .Some("--capture") { return Gst.serve().to_u8() }
         if std.sys.Env.arg(0) is .Some(a) && (a == "--version" || a == "-V") {
             actas.print("actasd $VERSION\n")
             return 0
