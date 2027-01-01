@@ -7,16 +7,10 @@ pub fn which(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     false
 }
 
-/// Starts a program that outlives this one, in `dir` (empty: the current one).
+/// `actas.launch`, with a clear message when the program is missing.
 pub fn detach(argv: [str], dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { actas.Err } {
     if argv.len == 0 || !which(argv[0]) { fail actas.Err { msg: "no pude ejecutar «${if argv.len > 0 { argv[0] } else { "" }}»" } }
-    let cmd = std.sys.command("setsid")
-    std.sys.arg(mut cmd, "-f")
-    for a in argv { std.sys.arg(mut cmd, a) }
-    if !dir.is_empty() { std.sys.in_dir(mut cmd, dir) }
-    cmd.stdout = .Null
-    cmd.stderr = .Null
-    let _ = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { kind, .. } => fail actas.Err { msg: "no pude ejecutar «${argv[0]}»: $kind" } }
+    try { actas.launch(argv, dir)? } catch { std.sys.IoError { kind, .. } => fail actas.Err { msg: "no pude ejecutar «${argv[0]}»: $kind" } }
 }
 
 /// The command line that opens Codex with its first message. The remaining arguments of a terminal

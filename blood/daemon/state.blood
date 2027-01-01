@@ -193,19 +193,14 @@ priv fn Daemon.on_button(mut d: Daemon, id: u32, key: str) needs { Machine, std.
     if r is .Err(e) { std.Log.warn("acción «$key»: ${e.msg}") }
 }
 
-/// Opens the GUI: the `actas` next to this program, or the one in `PATH`. `setsid` leaves it on its
-/// own, so that it outlives the daemon.
+/// Opens the GUI: the `actas` next to this program, or the one in `PATH`.
 pub fn open_app(args: [str]) needs { std.sys.Process, std.sys.Fs, std.Log } {
-    let cmd = std.sys.command("setsid")
-    std.sys.arg(mut cmd, "-f")
     try {
         let own = std.sys.Process.self_path()?
         let beside = if (try std.path.parent(own)).ok() is .Some(dir) { "$dir/actas" } else { "" }
-        std.sys.arg(mut cmd, if actas.exists(beside) { beside } else { "actas" })
-        for a in args { std.sys.arg(mut cmd, a) }
-        cmd.stdout = .Null
-        cmd.stderr = .Null
-        let _ = std.sys.Process.run_status(cmd)?
+        let argv = [if actas.exists(beside) { beside } else { "actas" }].to_vec()
+        for a in args { argv.push(a.clone()) }
+        actas.launch(argv, "")?
     } catch { std.sys.IoError { kind, .. } => std.Log.warn("no pude abrir actas: $kind") }
 }
 

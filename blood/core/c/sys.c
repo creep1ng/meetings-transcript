@@ -26,6 +26,11 @@ int actas_sock_connect(const char *path) {
 
 int actas_sock_accept(int listener) { return accept4(listener, nullptr, nullptr, SOCK_CLOEXEC); }
 
+bool actas_sock_waiting(int listener) {
+    struct pollfd p = {.fd = listener, .events = POLLIN};
+    return poll(&p, 1, 0) > 0;
+}
+
 // Bytes read, 0 when nothing arrived in time, -1 when the other side is gone. A descriptor that
 // comes along is left in `*passed`.
 int64_t actas_sock_recv(int fd, uint8_t *dst, size_t cap, int *passed, int timeout_ms) {

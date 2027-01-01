@@ -61,6 +61,18 @@ test "formats durations" {
     assert fmt_ms(3_723_000) == "1:02:03"
 }
 
+/// Starts a program that outlives this one, in `dir` (empty: the current one). It gets a session and
+/// an output of its own, so that whoever started us neither waits for it nor takes it down.
+pub fn launch(argv: [str], dir: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("setsid")
+    std.sys.arg(mut cmd, "-f")
+    for a in argv { std.sys.arg(mut cmd, a) }
+    if !dir.is_empty() { std.sys.in_dir(mut cmd, dir) }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
 /// Writes to standard output; a closed pipe is not an error.
 pub fn print(s: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out_no_sigpipe(s)? } catch {

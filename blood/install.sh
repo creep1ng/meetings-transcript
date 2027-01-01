@@ -49,7 +49,7 @@ output_path = "$XDG_CONFIG_HOME/actas/theme.json"
 TOML
 fi
 
-# A running interface would keep the old binary; the daemon starts it again.
+# An open window would keep the old binary.
 pkill -x actas 2>/dev/null || true
 systemctl --user daemon-reload
 systemctl --user enable --now actasd.service

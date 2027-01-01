@@ -21,5 +21,5 @@ pub fn state_dir() -> str needs { std.sys.Env } { "${state_home()}/actas" }
 pub fn runtime_dir() -> str needs { std.sys.Env } { std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp" }
 /// Unix socket of the daemon.
 pub fn socket_path() -> str needs { std.sys.Env } { "${runtime_dir()}/actas.sock" }
-/// Unix socket of the resident GUI process.
+/// Unix socket of the window process, while there is one.
 pub fn ui_socket_path() -> str needs { std.sys.Env } { "${runtime_dir()}/actas-ui.sock" }
