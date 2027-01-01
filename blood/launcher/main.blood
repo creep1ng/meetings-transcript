@@ -1,5 +1,5 @@
-/// Only exec the desktop when the resident process is absent. Keep the PID,
-/// environment, and process name for the daemon and the Noctalia widget.
+/// Starts the window process when there is none, and returns without waiting for it: the Noctalia
+/// widget kills the commands that take more than five seconds.
 namespace launcher
 
 pub fn main() -> u8 {
@@ -9,13 +9,12 @@ pub fn main() -> u8 {
                 let exe = std.sys.Process.self_path()?
                 let dir = (try std.path.parent(exe)).ok() ?? "."
                 let ui = "$dir/.actas-ui/actas"
-                std.sys.exec_replace(ui, ["actas", arg.clone()], std.sys.Env.snapshot())?
+                actas.launch([ui, arg.clone()], "")?
             }
             0
         } catch {
             actas.Err { msg } => { std.sys.Stdio.eprintln("actas: $msg"); 1 }
             std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("actas: $kind"); 1 }
-            std.os.Errno { code } => { std.sys.Stdio.eprintln("actas: no se pudo abrir .actas-ui/actas (errno $code)"); 1 }
         }
     }
 }

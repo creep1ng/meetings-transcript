@@ -1,4 +1,4 @@
-/// State of the resident window process, and what every message does to it.
+/// State of the window process, and what every message does to it.
 namespace app
 
 pub extern service Player {
@@ -390,24 +390,24 @@ pub fn App.hide(mut a: App, w: Win) needs { Desk } {
         if a.db is .Some(db) { db.close() }
         a = App { listener: a.listener, p: a.p.clone(), stamp: a.stamp, popover: a.popover, status: a.status.clone(), offline: a.offline, events: move a.events, asks: move a.asks, metering: a.metering, mic: a.mic, system: a.system }
     }
-    // Nothing on screen: nothing to follow.
-    if !a.main && !a.popover {
-        a.events.close()
-        a.asks.close()
-        a.status = .None
-    }
 }
 
-/// A line that another process left in our socket.
-priv fn App.on_visitor(mut a: App) needs { Desk } {
+/// The line that another process left in our socket; empty if it said nothing.
+pub fn App.read_visitor(a: App) -> str needs { actas.Socket } {
+    // The loop may announce again a visitor that was already served.
+    if !actas.Socket.waiting(a.listener) { return "" }
     let fd = actas.Socket.accept(a.listener)
-    if fd < 0 { return }
+    if fd < 0 { return "" }
     defer actas.Socket.close(fd)
     let chunk: [u8; 1024] = [0; 1024]
     let passed: i32 = -1
     let n = actas.Socket.recv(fd, mut chunk, mut passed, 500)
-    if n <= 0 { return }
-    let line = std.text.from_utf8_lossy(chunk[..n.to_u64()]).trim().clone()
+    if n <= 0 { return "" }
+    std.text.from_utf8_lossy(chunk[..n.to_u64()]).trim().clone()
+}
+
+priv fn App.on_visitor(mut a: App) needs { Desk } {
+    let line = a.read_visitor()
     match line {
         "main" => a.show(.Main)
         "popover" => if a.popover { a.hide(.Popover) } else { a.show(.Popover) }

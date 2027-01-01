@@ -1,8 +1,7 @@
 /// `actas`: main window, recording panel and command line.
 ///
-/// One resident process serves every window. `actas` and `actas popover` first try
-/// `$XDG_RUNTIME_DIR/actas-ui.sock`: if a window process is listening they hand it the request and
-/// exit at once. The daemon starts `actas --background` at login, so that the first click is fast.
+/// One process serves every window, and ends with the last one. `actas` and `actas popover` first try
+/// `$XDG_RUNTIME_DIR/actas-ui.sock`: if a window process is listening they hand it the request.
 namespace app
 
 priv fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
@@ -40,23 +39,32 @@ priv fn reveal(mut r: ui.app.Runner<Win, Msg>, ix: u64) -> bool {
     true
 }
 
-priv fn run_ui(first: Option<Win>) needs { Desk, ui.WindowHost } fails { actas.Err } {
+/// Nothing on screen: gives back the memory. New requests start another process as soon as the socket
+/// is gone; those that arrived before that are passed on to one.
+priv fn leave(a: App, path: str) needs { Desk } {
+    let _ = try std.sys.Fs.remove(path)
+    while actas.Socket.waiting(a.listener) {
+        let line = a.read_visitor()
+        if line != "main" && line != "popover" { continue }
+        let _ = try { actas.launch([std.sys.Process.self_path()?, if line == "main" { "" } else { line }], "")? }
+    }
+}
+
+priv fn run_ui(arg: str) needs { Desk, ui.WindowHost } fails { actas.Err } {
     let path = actas.ui_socket_path()
-    let listener = actas.listen(path, "otra ventana de Actas está arrancando")?
+    let listener = try { actas.listen(path, "otra ventana de Actas está arrancando")? } catch {
+        // Two clicks in a row: the other process won, and it can serve both.
+        e => if commands.tell_ui(if arg == "popover" { arg } else { "main" }) { return } else { fail e }
+    }
     defer std.sys.close_quiet(move listener)
     let a = App.open(listener.borrow().raw_fd())
-    if first is .Some(w) { a.show(w) }
+    a.show(if arg == "popover" { .Popover } else { .Main })
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
     r.set_quit_policy(.Explicit)
     let tries: u64 = 0
     loop {
-        // With nothing on screen there is nothing to do until somebody calls.
-        if !a.main && !a.popover && r.open_count() == 0 {
-            let none = ui.Cmds.new<Msg>()
-            a.on(.Visitor, mut none)
-            continue
-        }
+        if !a.main && !a.popover && r.open_count() == 0 { return leave(a, path) }
         if !r.next(mut a, shell, draw, { mut a, move m, mut c => a.on(move m, mut c) }) { return }
         if a.follow is .Some(ix) {
             tries += 1
@@ -69,9 +77,7 @@ priv fn run_ui(first: Option<Win>) needs { Desk, ui.WindowHost } fails { actas.E
 pub fn main() -> u8 {
     provide { Desk, ui.WindowHost } {
         try {
-            if commands.dispatch()? is .Some(arg) {
-                run_ui(match arg { "popover" => .Some(.Popover), "--background" => .None, _ => .Some(.Main) })?
-            }
+            if commands.dispatch()? is .Some(arg) { run_ui(arg)? }
             0
         } catch {
             actas.Err { msg } => {

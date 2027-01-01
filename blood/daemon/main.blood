@@ -160,8 +160,6 @@ priv fn run() needs { Runtime, engine.Fft, engine.Ort, std.tasks.Tasks, std.Log 
     let work = std.sync.Channel.unbounded<Work>()
     let done = std.sync.Channel.unbounded<Done>()
     defer { chores.release(); work.release(); done.release() }
-    // Warm up the resident GUI process, so that the first click opens at once.
-    open_app(["--background"])
     std.Log.info("actasd en marcha ($socket)")
     let result: Result<(), actas.Err> = .Ok(())
     scope {

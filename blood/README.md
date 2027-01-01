@@ -34,8 +34,8 @@ limita la concurrencia en equipos con poca memoria. Si cambias de SDK, añade `-
 
 | Ejecutable en `target/release` | Función |
 | --- | --- |
-| `actas` | Procesa la línea de órdenes. Para mostrar una ventana, contacta con la interfaz residente o inicia la de este directorio. |
-| `.actas-ui/actas` | Mantiene las ventanas, el panel y la reproducción. Conserva esta ruta relativa al copiar la aplicación. |
+| `actas` | Procesa la línea de órdenes. Para mostrar una ventana, contacta con la interfaz abierta o inicia la de este directorio, sin esperar a que termine. |
+| `.actas-ui/actas` | Mantiene las ventanas, el panel y la reproducción. Termina al cerrar la última ventana. Conserva esta ruta relativa al copiar la aplicación. |
 | `actasd` | Detecta llamadas, graba, atiende la cola de transcripción y gestiona la bandeja y las notificaciones. |
 
 El motor usa VAD, Parakeet, Sortformer y CAM++ sobre ONNX Runtime. Cuando hay trabajo, `actasd`

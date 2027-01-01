@@ -131,8 +131,8 @@ priv fn download_models(yes: bool) needs { Shell } fails { actas.Err } {
     let _ = try actas.request(.ReloadConfig)
 }
 
-/// Tells the resident window process something, if there is one.
-priv fn tell_ui(line: str) -> bool needs { actas.Socket, std.sys.Env } {
+/// Tells the window process something, if there is one.
+pub fn tell_ui(line: str) -> bool needs { actas.Socket, std.sys.Env } {
     let fd = actas.Socket.connect("${actas.ui_socket_path()}\0")
     if fd < 0 { return false }
     defer actas.Socket.close(fd)
@@ -175,14 +175,13 @@ priv fn run_cli(args: [str]) needs { Shell } fails { actas.Err } {
     let _ = actas.call(request)?
 }
 
-/// Return the requested window only when the resident process is absent.
+/// Return the requested window only when no window process took the request.
 pub fn dispatch() -> Option<str> needs { Shell } fails { actas.Err } {
     let args = std.os.args()
     let first = if args.len() > 0 { args[0].clone() } else { "" }
     let line = match first {
         "" => "main"
         "popover" => "popover"
-        "--background" => ""
         _ => { run_cli(args)?; return .None }
     }
     if tell_ui(line) { .None } else { .Some(first) }
