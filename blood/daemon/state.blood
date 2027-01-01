@@ -225,8 +225,6 @@ priv fn Daemon.on_pick(mut d: Daemon, p: Pick) needs { Machine, std.Log } {
 
 priv fn Daemon.start(mut d: Daemon, title: Option<str>, video: bool, client: Option<u64>) needs { Machine, std.Log } fails { actas.Err } {
     if d.recording() || d.starting is .Some(_) { fail actas.Err { msg: "ya hay una grabación en curso" } }
-    // Defer loading the plugin registry until capture, before asking the portal for a stream.
-    if !Gst.init() { fail actas.Err { msg: "no se pudo iniciar GStreamer" } }
     d.detector.recording_started()
     let s = Starting { title: title.clone(), call: if d.suggestion is .Some(_) { d.suggestion.clone() } else { d.detector.current.clone() }, client }
     d.suggestion = .None
