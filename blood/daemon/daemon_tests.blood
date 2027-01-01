@@ -69,6 +69,13 @@ test "finds the apps that capture audio in pw-dump" {
     assert capture_apps(dump, ["brave", "zoom"], 4242) == ["zoom"]
 }
 
+test "the default apps include Helium" {
+    let dump = std.json.Value.parse(r#"[
+        {"type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Input/Audio", "application.process.binary": "helium", "application.name": "Helium input"}}}
+    ]"#)?
+    assert capture_apps(dump, actas.Detection {}.apps, 1) == ["helium"]
+}
+
 test "names the call by the title of its window" {
     provide { actas.Host } {
         let titles = actas.Titles.compile(actas.default_patterns())
