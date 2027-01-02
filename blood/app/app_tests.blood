@@ -1,4 +1,4 @@
-/// What the windows compute before drawing. The Rust version had no tests for its interface.
+/// What the windows compute before drawing.
 namespace app
 
 test "theme colours are read in both notations" {
@@ -94,20 +94,6 @@ test "sizes and percentages" {
     assert human_bytes(2_500_000_000).contains("GB")
     assert commands.percent(0.456) == "46 %"
     assert commands.percent(7.0) == "100 %"
-}
-
-test "a command keeps its quoted arguments" {
-    let words: Vec<str> = ["kitty", "--title", "Actas · Codex"]
-    assert command_line(words) == "kitty --title \"Actas · Codex\""
-    assert command_words(command_line(words)) == words
-    assert command_words("  foot   -e ") == ["foot", "-e"]
-}
-
-test "the Codex command carries the title and the transcript" {
-    let s = actas.Summary { prompt: "Resume «{title}» de {transcript}", ..actas.Summary {} }
-    let c = codex_command(s, "Semanal", "/r/transcript.md")
-    assert c[0] == "kitty"
-    assert c[c.len() - 1] == "Resume «Semanal» de /r/transcript.md"
 }
 
 test "saving without changes keeps the configuration" {

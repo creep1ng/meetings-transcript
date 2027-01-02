@@ -88,17 +88,13 @@ test "names the call by the title of its window" {
     }
 }
 
-test "the pipelines are valid" {
+test "the pipeline is valid" {
     provide { Gst, std.Log.Null } {
         assert Gst.init()
         let dir = "/tmp/actas test \"q\""
         let desc = audio_pipeline(dir, actas.Capture {})
         assert desc.contains("device=\"@DEFAULT_MONITOR@\"")
         // Building makes the elements but does not start them.
-        Gst.free(build(desc, 0, -1)?)
-        let assert .Some((x264, _)) = pick_encoder(.X264)
-        assert x264.starts_with("x264enc")
-        let assert .Some((best, _)) = pick_encoder(.Auto)
-        Gst.free(build(video_pipeline(dir, Screen { fd: 0, node: 1, label: "" }, 15, best), 0, -1)?)
+        Gst.free(build(desc, 0)?)
     }
 }

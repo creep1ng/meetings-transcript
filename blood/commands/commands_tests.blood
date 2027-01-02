@@ -1,0 +1,88 @@
+/// What goes to Codex and Notion, and what is understood from their answers.
+namespace commands
+
+priv fn say(id: i64, who: i64, at: i64, text: str) -> actas.Segment { actas.Segment { id, speaker_id: .Some(who), start_ms: at, end_ms: at + 900, text: text.clone() } }
+
+priv fn talk() -> actas.Transcript {
+    actas.Transcript {
+        meeting: actas.Meeting { id: "m", title: "Semanal", platform: .Some("Meet"), started_at: 0, duration_ms: 65_000, dir: "/tmp/m", status: .Done }
+        speakers: [actas.Speaker { id: 1, track: "mic", label: "Yo" }, actas.Speaker { id: 2, track: "system", label: "Hablante 1", name: .Some("Ana_B") }]
+        segments: [say(1, 1, 0, "eh bueno"), say(2, 1, 1000, " empecemos "), say(3, 2, 2000, "mmm"), say(4, 1, 61_000, "1. el * servidor")]
+        marks: [actas.Mark { id: 1, at_ms: 1000, label: "Inicio" }]
+    }
+}
+
+test "the segments of one person are one turn" {
+    let t = turns_of(talk())
+    assert [x.text.clone() for x in t] == ["eh bueno empecemos", "mmm", "1. el * servidor"]
+    assert t[0].speaker == "Yo" && t[1].speaker == "Ana_B" && t[2].at_ms == 61_000
+}
+
+test "chunks cover every turn once" {
+    let texts: Vec<str> = ["a".repeat(5000), "b".repeat(5000), "c".repeat(20_000), "d", "e"]
+    assert chunks_of(texts) == [(0u64, 1u64), (1, 2), (2, 3), (3, 5)]
+    assert chunks_of([]).is_empty()
+}
+
+test "a turn that is lost or summarized stays as it was" {
+    let long = "el presupuesto del servidor son veinticuatro mil pesos y lo paga el equipo de datos en enero"
+    let before: Vec<str> = ["eh bueno bueno sí", long.clone(), "mmm", "vale vale"]
+    let answer: Vec<Piece> = [Piece { id: 2, text: "" }, Piece { id: 0, text: "Bueno, sí." }, Piece { id: 1, text: "Hablan del presupuesto." }]
+    let (after, kept) = merge(before, answer)
+    assert after == ["Bueno, sí.", long, "", "vale vale"]
+    assert kept == 2
+}
+
+test "the prompt carries the instructions and the limits" {
+    let p = cleanup_prompt("", ["hola \"tú\""])
+    assert p.contains("Fix punctuation") && p.contains("Do not summarize") && p.contains(r#"[{"id":0,"text":"hola \"tú\""}]"#)
+    let mine = cleanup_prompt("Solo puntuación.", ["x"])
+    assert mine.contains("Solo puntuación.") && !mine.contains("Fix punctuation") && mine.contains("Do not summarize")
+}
+
+test "the events of Codex" {
+    let ok = read_events([r#"{"type":"turn.started"}"#, "ruido", r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"turns\":[{\"id\":0,\"text\":\"Hola.\"}]}"}}"#])?
+    assert ok == [Piece { id: 0, text: "Hola." }]
+    let bad = try read_events([r#"{"type":"turn.failed","error":{"message":"usage limit"}}"#])
+    assert bad is .Err(e) && e.msg == "Codex: usage limit"
+}
+
+test "the page keeps who spoke and leaves out the empty turns" {
+    provide { std.sys.Clock.Live } {
+        let t = talk()
+        let parts = page_parts(t, turns_of(t), ["Bueno, empecemos.", "", "1. El * servidor"])
+        assert parts.len() == 1
+        assert parts[0].contains("- Participantes: Yo, Ana\\_B\n") && parts[0].contains("- `00:01` Inicio\n")
+        assert parts[0].ends_with("\n**Yo** `00:00`\n\nBueno, empecemos.\n\n**Yo** `01:01`\n\n1\\. El \\* servidor\n")
+        assert !parts[0].contains("**Ana")
+        let long = "palabra ".repeat(2000)
+        assert page_parts(t, turns_of(t), [long.clone(), long, "fin"]).len() == 2
+    }
+}
+
+test "where a database takes new entries" {
+    let text = r#"<database url="x"><data-sources>
+<data-source url="collection://1f6e-88" database-url="y">
+<data-source-state>
+{"schema":{"Fecha":{"name":"Fecha","type":"date"},"Doc name":{"name":"Doc name","type":"title"}},"url":"collection://1f6e-88"}
+</data-source-state>"#
+    assert collection_of(text) == .Some(("1f6e-88", "Doc name"))
+    assert collection_of("<page>") is .None
+}
+
+test "places and answers of Notion" {
+    let page = tool_result(std.json.Value.parse(r#"{"content":[{"type":"text","text":"{}"}],"structuredContent":{"url":"https://n/p/1?pvs=2","title":"Actas","metadata":{"type":"page"},"path":"Equipo / Notas"}}"#)?)?
+    assert place_of(page) == .Some(Place { url: "https://n/p/1", title: "Actas", kind: .Page, path: "Equipo / Notas" })
+    let list = tool_result(std.json.Value.parse(r#"{"content":[{"type":"text","text":"{\"results\":[{\"url\":\"https://n/p/2?a=1\",\"parent_data_source_url\":\"collection://7\"},{\"url\":\"https://n/p/2\"}]}"}]}"#)?)?
+    assert candidates(list.get("results")?) == ["collection://7", "https://n/p/2"]
+    let bad = try tool_result(std.json.Value.parse(r#"{"isError":true,"content":[{"type":"text","text":"{\"message\":\"Could not find page\"}"}]}"#)?)
+    assert bad is .Err(e) && e.msg == "Notion: Could not find page"
+    assert first_url(std.json.Value.parse(r#"{"pages":[{"id":"1","url":"https://n/p/9"}]}"#)?) == "https://n/p/9"
+}
+
+test "a link gives the identifier that Notion asks for" {
+    let id = "0123456789abcdef0123456789abcdef"
+    assert page_id("https://app.notion.com/p/$id?pvs=204") == id
+    assert page_id("https://www.notion.so/team/Notas-de-abril-$id") == id
+    assert page_id("https://app.notion.com/p/01234567-89ab-cdef-0123-456789abcdef") == id
+}

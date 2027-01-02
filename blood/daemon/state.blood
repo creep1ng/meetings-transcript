@@ -16,20 +16,15 @@ struct Notice { serial: u32, id: u32 = 0, topic: Topic, closed: bool = false }
 /// The recording in course.
 struct Active { meeting_id: str, title: str, platform: Option<str>, recorder: Recorder, call_ended: bool = false }
 
-/// A recording that waits for the user to choose what to capture.
-struct Starting { title: Option<str>, call: Option<Call>, client: Option<u64> }
-
 /// Commands that a client gives; the answer goes to it when the work is done.
 pub struct Daemon {
     config: actas.Config
     titles: actas.Titles
-    places: Places
     db: actas.Db
     pub bus: dbus.Bus
     /// Milliseconds since the start; the main loop keeps it.
     pub now: i64 = 0
     rec: Option<Active> = .None
-    starting: Option<Starting> = .None
     /// Recordings whose files are being closed, and who asked for it.
     closing: Vec<(str, i64, str, Option<u64>)> = []
     detector: Detector = Detector {}
@@ -48,7 +43,7 @@ pub struct Daemon {
     pub quitting: bool = false
 }
 
-pub fn Daemon.open(move config: actas.Config, move places: Places) -> Daemon needs { Machine, std.Log } fails { actas.Err } {
+pub fn Daemon.open(move config: actas.Config, places: Places) -> Daemon needs { Machine, std.Log } fails { actas.Err } {
     let db = actas.open_db(places.db)?
     db.recover_interrupted()?
     let bus = try { dbus.Bus.connect(places.bus)? } catch {
@@ -57,7 +52,7 @@ pub fn Daemon.open(move config: actas.Config, move places: Places) -> Daemon nee
             dbus.no_bus()
         }
     }
-    let d = Daemon { titles: actas.Titles.compile(config.detection.title_patterns), missing: engine.missing_models(config.transcription), queued: waiting(db), config: move config, places: move places, db, bus: move bus }
+    let d = Daemon { titles: actas.Titles.compile(config.detection.title_patterns), missing: engine.missing_models(config.transcription), queued: waiting(db), config: move config, db, bus: move bus }
     d.tray.status = d.status()
     d.on_wire(try {
         d.bus.subscribe("type='signal',interface='$NOTIFICATIONS',member='ActionInvoked'")?
@@ -84,8 +79,7 @@ pub fn Daemon.status(d: Daemon) -> actas.DaemonStatus needs { Machine } {
         recording: match d.rec {
             .Some(r) => .Some(actas.RecordingStatus {
                 meeting_id: r.meeting_id.clone(), title: r.title.clone(), platform: r.platform.clone(),
-                elapsed_ms: r.recorder.elapsed_ms(), paused: r.recorder.paused, video: r.recorder.has_video(),
-                source: r.recorder.source.clone(), encoder: r.recorder.encoder.clone(),
+                elapsed_ms: r.recorder.elapsed_ms(), paused: r.recorder.paused,
                 mic_level: r.recorder.mic, system_level: r.recorder.system,
                 bytes_written: r.recorder.bytes_written(), disk_free: Disk.free("${r.recorder.dir}\0"), call_ended: r.call_ended,
             })
@@ -184,7 +178,7 @@ priv fn Daemon.on_button(mut d: Daemon, id: u32, key: str) needs { Machine, std.
     let .Some(i) = d.notices.find_index({ n => n.id == id }) else { return }
     let .Some(n) = d.notices.try_remove(i) else { return }
     let r: Result<(), actas.Err> = match (n.topic, key) {
-        (.Suggestion, "record") => try d.start(.None, false, .None)
+        (.Suggestion, "record") => try d.start(.None, .None)
         (.Suggestion, "always") => try d.always_record()
         (.Suggestion, "dismiss") => .Ok(d.dismiss())
         (.CallEnded, "stop") => try d.stop(.None)
@@ -212,9 +206,7 @@ priv fn Daemon.on_pick(mut d: Daemon, p: Pick) needs { Machine, std.Log } {
         .Pause => try d.toggle_pause()
         .Mark => try d.mark(.None)
         .Stop => try d.stop(.None)
-        .Record => try d.start(.None, false, .None)
-        .RecordScreen => try d.start(.None, true, .None)
-        .Source => try forget_source(d.places.state_dir)
+        .Record => try d.start(.None, .None)
         .Quit => .Ok(d.shutdown())
         .Title | .Job | .Line => .Ok(())
     }
@@ -223,54 +215,42 @@ priv fn Daemon.on_pick(mut d: Daemon, p: Pick) needs { Machine, std.Log } {
 
 // ---------- recording ----------
 
-priv fn Daemon.start(mut d: Daemon, title: Option<str>, video: bool, client: Option<u64>) needs { Machine, std.Log } fails { actas.Err } {
-    if d.recording() || d.starting is .Some(_) { fail actas.Err { msg: "ya hay una grabación en curso" } }
+priv fn Daemon.start(mut d: Daemon, title: Option<str>, client: Option<u64>) needs { Machine, std.Log } fails { actas.Err } {
+    if d.recording() { fail actas.Err { msg: "ya hay una grabación en curso" } }
     d.detector.recording_started()
-    let s = Starting { title: title.clone(), call: if d.suggestion is .Some(_) { d.suggestion.clone() } else { d.detector.current.clone() }, client }
+    let call = if d.suggestion is .Some(_) { d.suggestion.clone() } else { d.detector.current.clone() }
     d.suggestion = .None
     d.close_notices(.Suggestion)
-    if video {
-        // `begin` follows when the user has chosen.
-        d.chores.push(.OpenScreen { remember: d.config.capture.remember_source })
-        d.starting = .Some(move s)
-        d.emit_status()
-        return
-    }
-    d.begin(s, .None)?
-}
-
-priv fn Daemon.begin(mut d: Daemon, s: Starting, screen: Option<Screen>) needs { Machine, std.Log } fails { actas.Err } {
-    let r = try d.record(s, screen)
+    let r = try d.record(title, call)
     if r is .Err(e) { d.notify("No se pudo empezar a grabar", e.msg, [], .None, false) }
-    d.answer(s.client, r)
+    d.answer(client, r)
     d.emit_status()
-    if r is .Err(e) && s.client is .None { fail e }
+    if r is .Err(e) && client is .None { fail e }
 }
 
-priv fn Daemon.record(mut d: Daemon, s: Starting, screen: Option<Screen>) needs { Machine, std.Log } fails { actas.Err } {
+priv fn Daemon.record(mut d: Daemon, wanted: Option<str>, call: Option<Call>) needs { Machine, std.Log } fails { actas.Err } {
     let now = actas.now_ms()
     let id = actas.local_time(now, "%Y%m%d-%H%M%S")
     let dir = "${d.config.storage.recordings_dir}/$id"
     try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, .. } => fail actas.Err { msg: "creando $dir: $kind" } }
-    let (title, platform, app): (Option<str>, Option<str>, Option<str>) = match s.call {
+    let (title, platform, app): (Option<str>, Option<str>, Option<str>) = match call {
         .Some(c) => (c.title.clone(), c.platform.clone(), .Some(c.app.clone()))
         .None => (.None, .None, .None)
     }
-    if s.title is .Some(t) && t.trim().len() > 0 { title = .Some(t.clone()) }
+    if wanted is .Some(t) && t.trim().len() > 0 { title = .Some(t.clone()) }
     let title = title ?? "Reunión ${actas.local_time(now, "%d/%m %H:%M")}"
-    let (recorder, problem) = Recorder.start(dir, d.config.capture, screen)?
-    let kept = try d.db.create_meeting(actas.Meeting { id: id.clone(), title: title.clone(), platform: platform.clone(), app, started_at: now, dir: dir.clone(), has_video: recorder.has_video() })
+    let recorder = Recorder.start(dir, d.config.capture)?
+    let kept = try d.db.create_meeting(actas.Meeting { id: id.clone(), title: title.clone(), platform: platform.clone(), app, started_at: now, dir: dir.clone() })
     if kept is .Err(e) {
         recorder.discard()
         fail e
     }
     std.Log.info("grabando «$title» en $dir")
-    if problem is .Some(why) { d.notify("Se perdió la captura de pantalla", "Sigo grabando el audio. ($why)", [], .None, false) }
     d.rec = .Some(Active { meeting_id: id.clone(), title, platform, recorder: move recorder })
     d.emit_library(id)
 }
 
-/// Reads the pipelines and sends the status; for every quarter of a second while recording.
+/// Reads the pipeline and sends the status; for every quarter of a second while recording.
 pub fn Daemon.tick(mut d: Daemon) needs { Machine, std.Log } { if d.poll() { d.emit_status() } }
 
 /// Sends the levels to the clients that draw them.
@@ -284,18 +264,13 @@ pub fn Daemon.emit_levels(mut d: Daemon) needs { Machine, std.Log } {
 /// Reads the capture; false when it failed and the recording is over.
 priv fn Daemon.poll(mut d: Daemon) -> bool needs { Machine, std.Log } {
     if move d.rec is .Some(r) {
-        let fate = r.recorder.poll()
-        if fate is .VideoLost(_) { r.recorder.drop_video() }
+        let failure = r.recorder.poll()
         d.rec = .Some(move r)
-        match fate {
-            .Fine => {}
-            .VideoLost(why) => d.notify("Se perdió la captura de pantalla", "Sigo grabando el audio. ($why)", [], .None, false)
-            .AudioFailed(why) => {
-                std.Log.error("la captura de audio falló: $why")
-                let _ = try d.stop(.None)
-                d.notify("La grabación se detuvo", why, [], .None, false)
-                return false
-            }
+        if failure is .Some(why) {
+            std.Log.error("la captura de audio falló: $why")
+            let _ = try d.stop(.None)
+            d.notify("La grabación se detuvo", why, [], .None, false)
+            return false
         }
     } else { d.rec = .None }
     true
@@ -306,7 +281,7 @@ priv fn Daemon.stop(mut d: Daemon, client: Option<u64>) needs { Machine, std.Log
         d.rec = .None
         d.close_notices(.CallEnded)
         d.closing.push((r.meeting_id.clone(), r.recorder.elapsed_ms(), r.title.clone(), client))
-        d.chores.push(.Finish { meeting_id: r.meeting_id.clone(), dir: r.recorder.dir.clone(), tracks: r.recorder.tracks })
+        d.chores.push(.Finish { meeting_id: r.meeting_id.clone(), dir: r.recorder.dir.clone(), audio: r.recorder.audio })
         d.emit_status()
     } else {
         d.rec = .None
@@ -315,7 +290,7 @@ priv fn Daemon.stop(mut d: Daemon, client: Option<u64>) needs { Machine, std.Log
 }
 
 priv fn Daemon.toggle(mut d: Daemon, client: Option<u64>) needs { Machine, std.Log } fails { actas.Err } {
-    if d.recording() { d.stop(client)? } else { d.start(.None, false, client)? }
+    if d.recording() { d.stop(client)? } else { d.start(.None, client)? }
 }
 
 priv fn Daemon.toggle_pause(mut d: Daemon) needs { Machine, std.Log } fails { actas.Err } {
@@ -358,7 +333,7 @@ priv fn Daemon.always_record(mut d: Daemon) needs { Machine, std.Log } fails { a
         d.config.detection.auto_record_titles.push(t)
         actas.save_config(d.config, actas.config_file())?
     }
-    d.start(.None, false, .None)?
+    d.start(.None, .None)?
 }
 
 priv fn Daemon.act(mut d: Daemon, a: Action) needs { Machine, std.Log } {
@@ -380,7 +355,7 @@ priv fn Daemon.act(mut d: Daemon, a: Action) needs { Machine, std.Log } {
         .AutoRecord(c) => {
             std.Log.info("grabación automática en ${c.app}")
             d.suggestion = .Some(c.clone())
-            let r = try d.start(.None, false, .None)
+            let r = try d.start(.None, .None)
             if r is .Err(_) { return }
             let title = match d.rec { .Some(r) => r.title.clone(), .None => "" }
             d.notify("Grabando la reunión", "«$title» · regla «grabar siempre»", [("stop", "Detener")], .Some(.CallEnded), false)
@@ -407,17 +382,7 @@ pub fn Daemon.on_done(mut d: Daemon, move done: Done) needs { Machine, std.Log }
     match move done {
         .Observed(seen) => {
             let call = call_of(seen, d.titles, d.config.detection)
-            let busy = d.recording() || d.starting is .Some(_)
-            if d.detector.observe(d.now, call, busy, d.config.detection) is .Some(a) { d.act(a) }
-        }
-        .Screen { screen, error } => {
-            let .Some(s) = d.starting.clone() else { return }
-            d.starting = .None
-            if screen is .None {
-                std.Log.warn("sin captura de pantalla: $error")
-                d.notify("Grabo solo el audio", "No se pudo capturar la pantalla: $error", [], .None, false)
-            }
-            let _ = try d.begin(s, screen)
+            if d.detector.observe(d.now, call, d.recording(), d.config.detection) is .Some(a) { d.act(a) }
         }
         .Finished { meeting_id, error } => {
             let .Some(i) = d.closing.find_index({ c => c.0 == meeting_id }) else { return }
@@ -489,8 +454,8 @@ pub fn Daemon.on_line(mut d: Daemon, client: u64, line: str) -> bool needs { Mac
                 d.lines.push((who, std.json.encode(actas.Response.Status(d.status()))))
                 false
             }
-            .Start { title, video } => { d.start(title, video, who)?; false }
-            .AcceptSuggestion { video } => { d.start(.None, video, who)?; false }
+            .Start { title } => { d.start(title, who)?; false }
+            .AcceptSuggestion => { d.start(.None, who)?; false }
             .Stop => { d.stop(who)?; false }
             .Toggle => { d.toggle(who)?; false }
             .TogglePause => { d.toggle_pause()?; true }
@@ -498,6 +463,7 @@ pub fn Daemon.on_line(mut d: Daemon, client: u64, line: str) -> bool needs { Mac
             .DismissSuggestion => { d.dismiss(); true }
             .Transcribe { meeting_id } => { d.enqueue(meeting_id)?; true }
             .ReloadConfig => { d.reload()?; true }
+            .Notify { title, body } => { d.notify(title, body, [], .None, false); true }
             .Quit => { d.shutdown(); true }
             .Levels(on) => {
                 d.meters.retain({ id => id != client })

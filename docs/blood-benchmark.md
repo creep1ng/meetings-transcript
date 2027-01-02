@@ -1,7 +1,7 @@
 # Actas: Rust frente a Blood
 
 Medido el 2027-01-01 en maincreep (Ryzen 5 9600X, RTX 4070 SUPER, 14 GB de RAM) con Blood 0.0.29 y Rust 1.99.
-Solo cubre la aplicación de escritorio. La herramienta de Python no se ha reescrito.
+Solo cubre la aplicación de escritorio. La versión de Rust se eliminó tras esta comparación.
 Las cifras son anteriores al medidor de audio fluido y al arreglo de la bandeja, que añaden unas cien líneas.
 
 La meta era gastar la mitad que Rust, o menos, en todo salvo en tokens.
@@ -168,20 +168,7 @@ sólido se aplican con la ventana abierta. Se probó al 100 %, 125 % y 150 %.
 
 Sin comprobar en Blood: grabar la pantalla por el portal, descargar los modelos y el uso diario con llamadas reales.
 
-## Repetir las medidas
+## Datos
 
 Los [datos de cada ejecución](blood-metrics.json) incluyen los hashes de los binarios y del audio.
-Las medidas de ventanas usaron guiones temporales que no están en el repositorio.
-
-```sh
-# Desde la raíz. Trabaja en una copia desechable.
-python blood/tools/measure-build.py rust release --memory
-python blood/tools/measure-build.py blood release --memory
-
-# Audio sintético (necesita espeak-ng) y comparación en directorios aislados.
-python blood/tools/fixture.py /ruta/audio
-python blood/tools/measure-runtime.py /ruta/audio /ruta/modelos /ruta/rust /ruta/blood --runs 3
-```
-
-Cada directorio de programas contiene `actas`, `actasd` y `transcribe`. En Blood, también `.actas-ui/actas`.
-`transcribe` se compila con `blood build daemon.transcribe.main` en Blood y con el ejemplo `transcribe` de `actas-engine` en Rust.
+Los guiones de medida y la versión de Rust se eliminaron después; siguen en el commit `47ca5f2`.

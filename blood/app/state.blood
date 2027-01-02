@@ -34,7 +34,8 @@ pub enum Dialog {
     RenameVoice(i64)
     DeleteMeeting { id: str, title: str }
     DeleteVoice { id: i64, name: str }
-    Codex
+    /// Where to save the transcript in Notion.
+    Notion
     Download(u64)
 }
 
@@ -66,8 +67,11 @@ pub enum Msg {
     TogglePlay
     PlayFrom { ms: i64, segment: Option<u64> }
     Export
-    Video
     Folder
+    // Notion.
+    FindPlaces
+    PickPlace(u64)
+    OpenPage
     // Dialogs.
     Open(Dialog)
     Edit(str)
@@ -119,7 +123,6 @@ pub struct App {
     pub dates: Vec<str> = []
     pub selected: str = ""
     pub detail: Option<actas.Transcript> = .None
-    pub has_video: bool = false
     /// When the selected meeting began.
     pub started: str = ""
     pub page: Page = .Library
@@ -135,6 +138,15 @@ pub struct App {
     pub follow: Option<u64> = .None
     pub dialog: Option<Dialog> = .None
     pub edit: str = ""
+    /// How the export of the selected meeting to Notion goes.
+    pub export: Option<commands.Export> = .None
+    /// Places that the dialog offers, and the chosen one.
+    pub places: Vec<commands.Place> = []
+    pub place: Option<u64> = .None
+    /// What was last looked for in Notion, while there is no answer.
+    pub asked: str = ""
+    pub finding: bool = false
+    pub find_error: str = ""
     pub toasts: Vec<Toast> = []
     next_toast: u64 = 0
     pub settings: Settings = Settings {}
@@ -159,9 +171,8 @@ priv fn Link.dial(mut l: Link) -> bool needs { actas.Socket, std.sys.Env } {
 /// The lines that arrived; closes itself when the daemon is gone.
 priv fn Link.lines(mut l: Link) -> Vec<str> needs { actas.Socket } {
     let chunk: [u8; 16384] = [0; 16384]
-    let passed: i32 = -1
     let out: Vec<str> = []
-    let n = actas.Socket.recv(l.fd, mut chunk, mut passed, 0)
+    let n = actas.Socket.recv(l.fd, mut chunk, 0)
     if n < 0 { l.close(); return out }
     l.reader.push(chunk[..n.to_u64()])
     while l.reader.next() is .Some(line) { out.push(line) }
@@ -254,9 +265,11 @@ priv fn App.reload_meetings(mut a: App) needs { Desk } {
 
 priv fn App.reload_detail(mut a: App) needs { Desk } {
     a.detail = try { actas.load_transcript(a.library()?, a.selected)? } catch { actas.Err { .. } => .None }
-    a.has_video = if a.detail is .Some(d) { actas.exists(d.meeting.video_path()) } else { false }
     a.started = if a.detail is .Some(d) { actas.local_time(d.meeting.started_at, "%d/%m/%Y %H:%M") } else { "" }
+    a.reload_export()
 }
+
+priv fn App.reload_export(mut a: App) needs { Desk } { a.export = if a.detail is .Some(d) { commands.load_export(d.meeting.dir) } else { .None } }
 
 /// After a change in the library: keeps the selection, or takes the newest meeting.
 priv fn App.refresh(mut a: App) needs { Desk } {
@@ -400,8 +413,7 @@ pub fn App.read_visitor(a: App) -> str needs { actas.Socket } {
     if fd < 0 { return "" }
     defer actas.Socket.close(fd)
     let chunk: [u8; 1024] = [0; 1024]
-    let passed: i32 = -1
-    let n = actas.Socket.recv(fd, mut chunk, mut passed, 500)
+    let n = actas.Socket.recv(fd, mut chunk, 500)
     if n <= 0 { return "" }
     std.text.from_utf8_lossy(chunk[..n.to_u64()]).trim().clone()
 }
@@ -411,13 +423,45 @@ priv fn App.on_visitor(mut a: App) needs { Desk } {
     match line {
         "main" => a.show(.Main)
         "popover" => if a.popover { a.hide(.Popover) } else { a.show(.Popover) }
-        _ => if line.starts_with("download") { a.settings.on_download(line) }
+        "notion-found" => a.on_places()
+        _ => if line.starts_with("download") { a.settings.on_download(line) } else if line == "notion-export ${a.selected}" { a.reload_export() }
     }
+}
+
+// ---------- Notion ----------
+
+/// Looks for the text of the dialog in Notion; without text, for the recent pages.
+priv fn App.find_places(mut a: App) needs { Desk } fails { actas.Err } {
+    a.asked = a.edit.trim()
+    a.finding = true
+    a.find_error = ""
+    a.place = .None
+    // What was used before is at hand while Notion answers.
+    a.places = if a.asked.is_empty() { commands.remembered() } else { [] }
+    if a.places.len() > 0 { a.place = .Some(0) }
+    detach_self(["notion", "find", "--ui", a.asked.clone()])?
+}
+
+/// The answer to the last search. Those of earlier searches are ignored.
+priv fn App.on_places(mut a: App) needs { Desk } {
+    let found = try { std.json.decode<commands.Found>(actas.read_file(commands.found_file())?)? } catch { actas.Err { .. } => return, std.json.Bad { .. } => return }
+    if !a.finding || found.query != a.asked { return }
+    a.finding = false
+    a.find_error = found.error.clone()
+    for p in found.places { if !a.places.any({ x => commands.same_place(x, p) }) { a.places.push(p.clone()) } }
+}
+
+/// Exports to the chosen place, in the background.
+priv fn App.accept_place(mut a: App) needs { Desk } fails { actas.Err } {
+    let .Some(i) = a.place else { return }
+    a.dialog = .None
+    a.export = .Some(commands.Export { stage: "Empezando", place: a.places[i].title.clone() })
+    detach_self(["notion", "send", a.selected.clone(), a.places[i].url.clone()])?
 }
 
 // ---------- dialogs ----------
 
-priv fn App.open_dialog(mut a: App, move d: Dialog, mut c: ui.Cmds<Msg>) {
+priv fn App.open_dialog(mut a: App, move d: Dialog, mut c: ui.Cmds<Msg>) needs { Desk } {
     a.edit = match d {
         .RenameMeeting(_) => if a.detail is .Some(t) { t.meeting.title.clone() } else { "" }
         .RenameSpeaker(id) => a.speaker_name(id)
@@ -429,7 +473,13 @@ priv fn App.open_dialog(mut a: App, move d: Dialog, mut c: ui.Cmds<Msg>) {
         _ => ""
     }
     if d is .RenameMeeting(_) | .RenameSpeaker(_) | .SaveVoice(_) | .RenameVoice(_) { c.focus(edit_field()) }
+    let notion = d == .Notion
     a.dialog = .Some(move d)
+    if notion {
+        c.focus(find_field())
+        let r = try a.find_places()
+        if r is .Err(e) { a.finding = false; a.find_error = e.msg.clone() }
+    }
 }
 
 priv fn App.speaker_name(a: App, id: i64) -> str {
@@ -439,6 +489,7 @@ priv fn App.speaker_name(a: App, id: i64) -> str {
 
 /// Does what the open dialog asks. A name left empty changes nothing.
 priv fn App.accept(mut a: App, mut c: ui.Cmds<Msg>) needs { Desk } fails { actas.Err } {
+    if a.dialog == .Some(.Notion) { return a.accept_place()? }
     let .Some(d) = move std.mem.take(mut a.dialog) else { return }
     let name = a.edit.trim().clone()
     match move d {
@@ -473,12 +524,11 @@ priv fn App.accept(mut a: App, mut c: ui.Cmds<Msg>) needs { Desk } fails { actas
             if a.library()?.delete_meeting(id)? is .Some(dir) { let _ = try std.sys.Fs.remove_tree(dir) }
             a.refresh()
         }
-        .Codex => if a.detail is .Some(t) { open_codex(actas.load_config().summary, t.meeting)? }
+        .Notion => {}
         .Download(_) => {
             a.settings.start_download()
             // It is a process of its own, so that closing the window does not interrupt it.
-            let own = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "actas" }
-            detach([own, "models", "download", "--yes"], "")?
+            detach_self(["models", "download", "--yes"])?
         }
     }
 }
@@ -538,12 +588,14 @@ pub fn App.on(mut a: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { Desk } {
             a.report(r, mut c)
         }
         .Export => { let r = try a.export_all(mut c); a.report(r, mut c) }
-        .Video => if a.detail is .Some(d) { let r = try open_video(d.meeting.video_path(), a.position); a.report(r, mut c) }
         .Folder => if a.detail is .Some(d) { let r = try open_folder(d.meeting.dir); a.report(r, mut c) }
+        .FindPlaces => { let r = try a.find_places(); a.report(r, mut c) }
+        .PickPlace(i) => a.place = .Some(i)
+        .OpenPage => if a.export is .Some(e) { let r = try open_folder(e.url); a.report(r, mut c) }
         .Open(d) => a.open_dialog(move d, mut c)
         .Edit(s) => a.edit = s
         .Accept => { let r = try a.accept(mut c); a.report(r, mut c) }
-        .Set(s) => if a.settings.set(move s) { a.say("La próxima grabación preguntará qué capturar.", mut c) }
+        .Set(s) => a.settings.set(move s)
         .Save => {
             let r = try a.settings.save()
             if r is .Ok(_) {

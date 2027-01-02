@@ -232,8 +232,6 @@ pub struct Bus {
     pub fd: i32
     /// This connection's name on the bus.
     pub name: str = ""
-    /// Last descriptor received, or -1.
-    pub passed: i32 = -1
     priv serial: u32 = 0
     priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Messages that arrived while waiting for a reply.
@@ -265,11 +263,9 @@ pub fn Bus.connect(address: str) -> Bus needs { actas.Socket } fails { actas.Err
     errdefer actas.Socket.close(fd)
     let id: Vec<u8> = []
     for c in std.bytes.of_str("${actas.Socket.uid()}") { id.push_hex(c.to_u64(), 2, .Lower) }
-    for line in ["\0AUTH EXTERNAL ${std.text.from_utf8_lossy(id)}\r\n", "NEGOTIATE_UNIX_FD\r\n"] {
-        if !actas.Socket.send(fd, line) || !b.fill(2000)? { fail lost() }
-        if b.buf.view_of()[..2] != b"OK" && b.buf.view_of()[..2] != b"AG" { fail actas.Err { msg: "D-Bus rechazó la conexión" } }
-        b.buf.clear()
-    }
+    if !actas.Socket.send(fd, "\0AUTH EXTERNAL ${std.text.from_utf8_lossy(id)}\r\n") || !b.fill(2000)? { fail lost() }
+    if b.buf.view_of()[..2] != b"OK" { fail actas.Err { msg: "D-Bus rechazó la conexión" } }
+    b.buf.clear()
     if !actas.Socket.send(fd, "BEGIN\r\n") { fail lost() }
     let r = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [])?
     b.name = r[0].str()
@@ -281,7 +277,7 @@ pub fn Bus.close(b: Bus) needs { actas.Socket } { actas.Socket.close(b.fd) }
 /// Reads what has arrived, waiting up to `timeout_ms`; false when nothing did.
 pub fn Bus.fill(mut b: Bus, timeout_ms: i32) -> bool needs { actas.Socket } fails { actas.Err } {
     let chunk: [u8; 16384] = [0; 16384]
-    let n = actas.Socket.recv(b.fd, mut chunk, mut b.passed, timeout_ms)
+    let n = actas.Socket.recv(b.fd, mut chunk, timeout_ms)
     if n < 0 { fail lost() }
     b.buf.push_bytes(chunk[..n.to_u64()])
     n > 0

@@ -10,7 +10,7 @@ const WATCHER: str = "org.kde.StatusNotifierWatcher"
 
 /// What the user picked in the tray.
 @derive(Copy, Eq)
-pub enum Pick { Popover, Toggle, Title, Pause, Mark, Stop, Record, RecordScreen, Job, Open, Source, Quit, Line }
+pub enum Pick { Popover, Toggle, Title, Pause, Mark, Stop, Record, Job, Open, Quit, Line }
 
 /// A menu entry; its id for the host is its position in `Pick`. A `Line` is a separator.
 @derive(Eq)
@@ -26,12 +26,11 @@ pub fn menu_rows(s: actas.DaemonStatus) -> Vec<Row> {
             Row { pick: .Mark, label: "Añadir marca" },
             Row { pick: .Stop, label: "Detener" },
         ]
-        .None => [Row { pick: .Record, label: "Grabar" }, Row { pick: .RecordScreen, label: "Grabar con pantalla" }]
+        .None => [Row { pick: .Record, label: "Grabar" }]
     }
     if s.transcribing is .Some(j) { rows.push(Row { pick: .Job, label: "Transcribiendo «${j.title}» · ${percent(j.progress)} %", enabled: false }) }
     rows.push(Row { pick: .Line })
     rows.push(Row { pick: .Open, label: "Abrir Actas" })
-    rows.push(Row { pick: .Source, label: "Elegir otra ventana para grabar" })
     rows.push(Row { pick: .Line })
     rows.push(Row { pick: .Quit, label: "Salir" })
     rows
@@ -211,12 +210,12 @@ pub fn Tray.on_call(t: Tray, mut b: dbus.Bus, m: dbus.Message) -> Option<Pick> n
 
 test "the menu follows the state" {
     let idle = menu_rows(actas.DaemonStatus {})
-    assert std.text.join([r.label.clone() for r in idle], "|") == "Grabar|Grabar con pantalla||Abrir Actas|Elegir otra ventana para grabar||Salir"
+    assert std.text.join([r.label.clone() for r in idle], "|") == "Grabar||Abrir Actas||Salir"
     assert clicked(idle, .Int(1), dbus.text("clicked")) == .Some(.Record)
-    assert clicked(idle, .Int(3), dbus.text("clicked")) == .None
+    assert clicked(idle, .Int(2), dbus.text("clicked")) == .None
     assert clicked(idle, .Int(1), dbus.text("hovered")) == .None
     let busy = actas.DaemonStatus { transcribing: .Some(actas.JobStatus { meeting_id: "x", title: "Weekly", progress: 0.42, stage: "" }) }
-    assert menu_rows(busy)[2].label == "Transcribiendo «Weekly» · 42 %"
+    assert menu_rows(busy)[1].label == "Transcribiendo «Weekly» · 42 %"
     assert tooltip(busy) == "Transcribiendo «Weekly» · 42 %"
 }
 

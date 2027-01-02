@@ -8,13 +8,13 @@ pub struct Config {
     pub capture: Capture = Capture {}
     pub transcription: Transcription = Transcription {}
     pub voices: Voices = Voices {}
-    pub summary: Summary = Summary {}
+    pub notion: Notion = Notion {}
     pub storage: Storage = Storage {}
 }
 
 @derive(Copy, Eq, std.Json) @std.Json(rename_all: "kebab-case")
 pub enum OnDetect {
-    /// Send a notification with "Grabar / Con pantalla / Ahora no".
+    /// Send a notification with "Grabar / Siempre con este título / Ahora no".
     Suggest
     /// Start recording without asking.
     Record
@@ -56,36 +56,8 @@ pub fn default_patterns() -> Vec<TitlePattern> {
     ]
 }
 
-@derive(Copy, Eq, std.Json) @std.Json(rename_all: "kebab-case")
-pub enum VideoEncoder {
-    /// First available of NVENC → VA-API → x264.
-    Auto
-    NvencH264
-    NvencH265
-    NvencAv1
-    VaapiH264
-    X264
-}
-
-pub const ENCODERS: [VideoEncoder; 6] = [.Auto, .NvencH264, .NvencH265, .NvencAv1, .VaapiH264, .X264]
-
-pub fn VideoEncoder.label(e: VideoEncoder) -> str {
-    match e {
-        .Auto => "Automático (NVENC → VA-API → software)"
-        .NvencH264 => "NVENC H.264"
-        .NvencH265 => "NVENC H.265"
-        .NvencAv1 => "NVENC AV1"
-        .VaapiH264 => "VA-API H.264"
-        .X264 => "Software (x264)"
-    }
-}
-
 @derive(Eq, std.Json)
 pub struct Capture {
-    pub encoder: VideoEncoder = .Auto
-    pub fps: u32 = 15
-    /// Reuse the window chosen in the portal dialog (`restore_token`).
-    pub remember_source: bool = true
     /// PulseAudio/PipeWire source names; empty means the system default.
     pub mic_device: str = ""
     pub monitor_device: str = ""
@@ -113,12 +85,13 @@ pub struct Voices {
 }
 
 @derive(Eq, std.Json)
-pub struct Summary {
-    /// Terminal that hosts the interactive Codex session.
-    pub terminal: Vec<str> = ["kitty", "--title", "Actas · Codex"]
+pub struct Notion {
+    /// Program that cleans the transcript and that has the connection with Notion.
     pub codex: str = "codex"
-    /// First message sent to Codex. `{transcript}` and `{title}` are replaced.
-    pub prompt: str = "Lee la transcripción de la reunión «{title}» en {transcript}. Resúmela (decisiones, acciones con responsable y fecha, temas abiertos) y pregúntame en qué página o base de Notion la guardo antes de escribir nada."
+    /// Cleaning is an easy task: a cheap model is enough.
+    pub model: str = "gpt-6-luna"
+    /// How to clean; empty means the instructions that Actas brings.
+    pub instructions: str = ""
 }
 
 @derive(Eq, std.Json)

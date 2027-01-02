@@ -3,20 +3,18 @@
 namespace daemon
 
 /// Fixed locations, resolved once: threads cannot read the environment.
-pub struct Places { pub db: str, pub state_dir: str, pub bus: str }
+pub struct Places { pub db: str, pub bus: str }
 
 pub enum Work { Wake(actas.Config), Quit }
 
 pub enum Chore {
     Observe(actas.Detection)
-    OpenScreen { remember: bool }
-    Finish { meeting_id: str, dir: str, tracks: Tracks }
+    Finish { meeting_id: str, dir: str, audio: u64 }
     Quit
 }
 
 pub enum Done {
     Observed(Seen)
-    Screen { screen: Option<Screen>, error: str }
     Finished { meeting_id: str, error: Option<str> }
     /// What the worker is doing, and how many meetings wait.
     Job { job: Option<actas.JobStatus>, queued: u64 }
@@ -43,11 +41,8 @@ pub fn run_chores(p: Places, inbox: std.sync.Channel<Chore>, move out: Outbox) n
         let chore = try { inbox.recv()? } catch { std.sync.ChannelClosed => return }
         match move chore {
             .Observe(c) => out.post(.Observed(observe_system(c)))
-            .OpenScreen { remember } => out.post(try { Done.Screen { screen: .Some(open_screen(p.bus, remember, p.state_dir)?), error: "" } } catch {
-                actas.Err { msg } => Done.Screen { screen: .None, error: msg }
-            })
-            .Finish { meeting_id, dir, tracks } => {
-                let error: Option<str> = try { tracks.finish(dir)?; .None } catch { actas.Err { msg } => .Some(msg) }
+            .Finish { meeting_id, dir, audio } => {
+                let error: Option<str> = try { finish_capture(audio, dir)?; .None } catch { actas.Err { msg } => .Some(msg) }
                 out.post(.Finished { meeting_id, error })
             }
             .Quit => return

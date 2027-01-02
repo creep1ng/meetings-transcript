@@ -1,4 +1,4 @@
-/// `actasd`: detects calls, records audio and screen, and transcribes locally.
+/// `actasd`: detects calls, records audio, and transcribes locally.
 ///
 /// The main thread owns the state and waits on every descriptor at once: IPC clients, the session
 /// bus, signals, and the answers of the two threads of `worker.blood`.
@@ -51,8 +51,7 @@ priv fn drop_client(mut clients: Vec<Client>, mut p: std.sys.Poller, id: u64) ne
 /// Reads what a client sent; false when it left.
 priv fn serve(mut d: Daemon, mut c: Client) -> bool needs { Runtime, std.Log } {
     let chunk: [u8; 4096] = [0; 4096]
-    let passed: i32 = -1
-    let n = actas.Socket.recv(c.fd, mut chunk, mut passed, 0)
+    let n = actas.Socket.recv(c.fd, mut chunk, 0)
     if n < 0 { return false }
     c.reader.push(chunk[..n.to_u64()])
     while c.reader.next() is .Some(line) { if d.on_line(c.id, line) { c.subscribed = true } }
@@ -146,7 +145,7 @@ priv fn run() needs { Runtime, engine.Fft, engine.Ort, std.tasks.Tasks, std.Log 
     let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { e => fail io(e) }
     defer { let _ = try std.sys.Signals.close(move signals) }
     let bus = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=${actas.runtime_dir()}/bus"
-    let places = Places { db: actas.db_file(), state_dir: actas.state_dir(), bus }
+    let places = Places { db: actas.db_file(), bus }
     let d = Daemon.open(actas.load_config(), places.clone())?
 
     let p = try { std.sys.Poll.open()? } catch { e => fail io(e) }

@@ -15,8 +15,6 @@ pub fn config_file() -> str needs { std.sys.Env } { "${config_home()}/actas/conf
 pub fn data_dir() -> str needs { std.sys.Env } { "${xdg("XDG_DATA_HOME", ".local/share")}/actas" }
 pub fn db_file() -> str needs { std.sys.Env } { "${data_dir()}/actas.db" }
 pub fn models_dir() -> str needs { std.sys.Env } { "${data_dir()}/models" }
-/// `~/.local/state/actas` (portal restore token).
-pub fn state_dir() -> str needs { std.sys.Env } { "${state_home()}/actas" }
 
 pub fn runtime_dir() -> str needs { std.sys.Env } { std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp" }
 /// Unix socket of the daemon.

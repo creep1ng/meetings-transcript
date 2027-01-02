@@ -1,4 +1,4 @@
-/// `actasd`: detects calls, records audio and screen, and transcribes locally.
+/// `actasd`: detects calls, records audio, and transcribes locally.
 Package {
     name: "daemon"
     caps: [.Env, .Fs, .Clock, .Net, .Stdio, .Process, .Scheduler]

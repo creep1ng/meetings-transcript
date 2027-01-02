@@ -1,5 +1,4 @@
-// Socket calls that Blood's std does not cover: receiving file descriptors over D-Bus and polling
-// one socket with a timeout. Descriptors are plain ints here.
+// Socket calls that Blood's std does not cover, such as polling one socket with a timeout. Descriptors are plain ints here.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
@@ -31,24 +30,14 @@ bool actas_sock_waiting(int listener) {
     return poll(&p, 1, 0) > 0;
 }
 
-// Bytes read, 0 when nothing arrived in time, -1 when the other side is gone. A descriptor that
-// comes along is left in `*passed`.
-int64_t actas_sock_recv(int fd, uint8_t *dst, size_t cap, int *passed, int timeout_ms) {
+// Bytes read, 0 when nothing arrived in time, -1 when the other side is gone.
+int64_t actas_sock_recv(int fd, uint8_t *dst, size_t cap, int timeout_ms) {
     struct pollfd p = {.fd = fd, .events = POLLIN};
     int ready = poll(&p, 1, timeout_ms);
     if (ready == 0 || (ready < 0 && errno == EINTR)) return 0;
-    union {
-        char buf[CMSG_SPACE(sizeof(int) * 4)];
-        struct cmsghdr align;
-    } control;
-    struct iovec io = {.iov_base = dst, .iov_len = cap};
-    struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
-    ssize_t n = recvmsg(fd, &m, MSG_CMSG_CLOEXEC);
+    ssize_t n = recv(fd, dst, cap, 0);
     if (n < 0 && errno == EINTR) return 0;
-    if (n <= 0) return -1;
-    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) memcpy(passed, CMSG_DATA(c), sizeof(int));
-    return n;
+    return n > 0 ? n : -1;
 }
 
 // False when the peer is gone, or has not read for two seconds.

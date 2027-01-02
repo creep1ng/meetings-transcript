@@ -1,4 +1,4 @@
-/// Things outside Actas: Codex in a terminal, the video player, the file manager and `curl`.
+/// Programs outside the window: the file manager, the browser and the jobs in the background.
 namespace app
 
 pub fn which(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -13,28 +13,12 @@ pub fn detach(argv: [str], dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     try { actas.launch(argv, dir)? } catch { std.sys.IoError { kind, .. } => fail actas.Err { msg: "no pude ejecutar «${argv[0]}»: $kind" } }
 }
 
-/// The command line that opens Codex with its first message. The remaining arguments of a terminal
-/// are the command to run (kitty, foot, alacritty and wezterm `start` all accept this).
-pub fn codex_command(s: actas.Summary, title: str, transcript: str) -> Vec<str> {
-    let argv = s.terminal.clone()
-    argv.push(s.codex.clone())
-    argv.push(s.prompt.replace("{transcript}", transcript).replace("{title}", title))
-    argv
+/// Starts this same program for a job that goes on when the window closes.
+pub fn detach_self(args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { actas.Err } {
+    let argv = [try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "actas" }].to_vec()
+    for a in args { argv.push(a.clone()) }
+    detach(argv, "")?
 }
 
-/// Opens an interactive Codex session in a terminal, in the folder of the meeting. The destination
-/// in Notion is decided in that conversation. This is the only path by which a transcript leaves
-/// the machine, and it only runs when the user asks.
-pub fn open_codex(s: actas.Summary, m: actas.Meeting) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { actas.Err } {
-    let transcript = "${m.dir}/transcript.md"
-    if !actas.exists(transcript) { fail actas.Err { msg: "todavía no hay transcripción" } }
-    if s.terminal.is_empty() { fail actas.Err { msg: "no hay terminal configurada" } }
-    detach(codex_command(s, m.title, transcript), m.dir)?
-}
-
-/// Opens the recording in the default player, at `at_ms` when that is mpv.
-pub fn open_video(path: str, at_ms: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { actas.Err } {
-    if which("mpv") { detach(["mpv", "--start=${at_ms.to_f64() / 1000.0}", path.clone()], "")? } else { open_folder(path)? }
-}
-
+/// A folder or a link, with the program that the desktop has for it.
 pub fn open_folder(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { actas.Err } { detach(["xdg-open", path.clone()], "")? }

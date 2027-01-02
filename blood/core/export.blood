@@ -84,7 +84,7 @@ pub fn load_transcript(db: Db, id: str) -> Option<Transcript> needs { Sqlite } f
     .Some(Transcript { meeting: move meeting, speakers: db.speakers(id)?, segments: db.segments(id)?, marks: db.marks(id)? })
 }
 
-/// Writes `transcript.md` next to the recording (what Codex reads). Called after transcribing and
+/// Writes `transcript.md` next to the recording. Called after transcribing and
 /// after renaming a meeting or a speaker.
 pub fn write_transcript_md(db: Db, id: str) needs { Sqlite, std.sys.Clock, std.sys.Fs } fails { Err } {
     if load_transcript(db, id)? is .Some(t) { write_file("${t.meeting.dir}/transcript.md", t.render(.Markdown))? }

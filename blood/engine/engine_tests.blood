@@ -1,4 +1,4 @@
-/// Behaviour of voice activity, chunking and assembly, ported from the Rust tests.
+/// Behaviour of voice activity, chunking and assembly.
 namespace engine
 
 /// Alternating stretches of silence (faint noise) and tone.

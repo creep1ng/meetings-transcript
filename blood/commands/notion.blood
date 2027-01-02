@@ -1,0 +1,446 @@
+/// Saves a cleaned transcript in Notion. It uses the connection with Notion that the user already
+/// has in Codex, through `codex app-server`: Actas calls the tools itself and no model takes part,
+/// so that the text arrives as it is, where the user chose.
+namespace commands
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "lowercase")
+pub enum PlaceKind { Page, Database }
+
+/// Where a transcript can go: under a page, or as a new entry of a database.
+@derive(Eq, std.Json)
+pub struct Place { pub url: str, pub title: str, pub kind: PlaceKind, pub path: str = "" }
+
+/// The answer to a search, for the window that asked.
+@derive(Eq, std.Json)
+pub struct Found { pub query: str, pub places: Vec<Place> = [], pub error: str = "" }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "lowercase")
+pub enum Step { Running, Done, Failed }
+
+/// How the last export of a meeting went; `notion.json` in its folder.
+@derive(Eq, std.Json)
+pub struct Export {
+    pub step: Step = .Running
+    pub pid: u32 = 0
+    pub stage: str = ""
+    pub progress: f32 = 0.0
+    pub place: str = ""
+    /// The new page.
+    pub url: str = ""
+    pub error: str = ""
+}
+
+/// A cleanup, kept to send it again without paying for it twice.
+@derive(std.Json)
+struct Cleaned { model: str, instructions: str, before: Vec<str>, after: Vec<str>, kept: u64 }
+
+const REMEMBERED: u64 = 5
+const SHOWN: i64 = 12
+/// Bytes of text in one call to Notion.
+const PART: u64 = 20_000
+const ANSWER_NS: u64 = 90_000_000_000
+
+pub fn found_file() -> str needs { std.sys.Env } { "${actas.runtime_dir()}/actas-notion.json" }
+priv fn places_file() -> str needs { std.sys.Env } { "${actas.state_home()}/actas/notion-places.json" }
+
+/// The places used before, the last one first.
+pub fn remembered() -> Vec<Place> needs { std.sys.Env, std.sys.Fs } { try { std.json.decode<Vec<Place>>(actas.read_file(places_file())?)? } catch { actas.Err { .. } => [], std.json.Bad { .. } => [] } }
+
+priv fn remember(p: Place) needs { std.sys.Env, std.sys.Fs } fails { actas.Err } {
+    let all: Vec<Place> = [p.clone()]
+    for old in remembered() { if !same_place(old, p) && all.len() < REMEMBERED { all.push(old.clone()) } }
+    actas.write_file(places_file(), std.json.encode(all))?
+}
+
+/// Links to the same page differ in what follows the `?`.
+pub fn bare(url: str) -> str { url.split("?")[0].clone() }
+/// The identifier at the end of a link. Notion does not take the link itself as the parent of a page.
+pub fn page_id(url: str) -> str {
+    let s = bare(url).replace("-", "")
+    if s.len() > 32 { s[s.len() - 32..].clone() } else { s }
+}
+pub fn same_place(a: Place, b: Place) -> bool { bare(a.url) == bare(b.url) }
+
+pub fn load_export(dir: str) -> Option<Export> needs { std.sys.Fs } {
+    let e = try { std.json.decode<Export>(actas.read_file("$dir/notion.json")?)? } catch { actas.Err { .. } => return .None, std.json.Bad { .. } => return .None }
+    if e.step == .Running {
+        let alive = try { actas.read_file("/proc/${e.pid}/cmdline")?.contains("notion") } catch { actas.Err { .. } => false }
+        if !alive { e.step = .Failed; e.error = "la exportación se interrumpió" }
+    }
+    .Some(e)
+}
+
+// ---------- the connection ----------
+
+linear struct Server { child: std.sys.IoChild, lines: actas.LineReader, next: i64, thread: str }
+
+priv fn json(s: str) -> str { std.json.encode(s.clone()) }
+
+fn Server.close(move s: Server) needs { std.sys.Process } {
+    let Server { child, .. } = move s
+    child.abort()
+}
+
+fn open_server(codex: str) -> Server needs { std.sys.Process } fails { actas.Err } {
+    let cmd = std.sys.command(codex)
+    std.sys.arg(mut cmd, "app-server")
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { kind, .. } => fail actas.Err { msg: "no pude ejecutar «$codex»: $kind" } }
+    let s = Server { child: move child, lines: actas.LineReader {}, next: 0, thread: "" }
+    errdefer s.close()
+    let hello = s.send("initialize", r#"{"clientInfo":{"name":"actas","version":"0.1.0"},"capabilities":{"experimentalApi":true}}"#)?
+    let _ = s.answer(hello)?
+    s.write(r#"{"method":"initialized"}"#)?
+    let opened = s.send("thread/start", r#"{"ephemeral":true,"sandbox":"read-only","approvalPolicy":"never","cwd":"/"}"#)?
+    let answer = s.answer(opened)?
+    if answer.get_view("thread") is .Some(t) { s.thread = text_at(t, "id") }
+    if s.thread.is_empty() { fail actas.Err { msg: "Codex no abrió la sesión" } }
+    s
+}
+
+priv fn Server.write(mut s: Server, line: str) fails { actas.Err } {
+    try { s.child.write_all(std.bytes.of_str("$line\n"))? } catch { std.sys.IoError { kind, .. } => fail actas.Err { msg: "comunicación con Codex: $kind" } }
+}
+
+/// Sends a request and returns its number.
+priv fn Server.send(mut s: Server, method: str, params: str) -> i64 fails { actas.Err } {
+    s.next += 1
+    s.write("{\"id\":${s.next},\"method\":${json(method)},\"params\":$params}")?
+    s.next
+}
+
+/// The next answer: its number, and its result or why it failed.
+priv fn Server.receive(mut s: Server) -> (i64, Result<std.json.Value, actas.Err>) fails { actas.Err } {
+    loop {
+        while s.lines.next() is .Some(line) {
+            let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => continue }
+            if v.get_view("method") is .Some(_) { continue }
+            let id = if v.get_view("id") is .Some(x) { x.as_i64() ?? 0 } else { continue }
+            if v.get_view("error") is .Some(e) { return (id, .Err(actas.Err { msg: text_at(e, "message") })) }
+            return (id, .Ok(v.get("result") ?? .Null))
+        }
+        let bytes = std.bytes.Bytes.new()
+        let n = try { s.child.read_stdout_within(mut bytes, ANSWER_NS)? } catch {
+            std.sys.IoError { kind, .. } => fail actas.Err { msg: if kind == .TimedOut { "Notion tardó demasiado en responder" } else { "comunicación con Codex: $kind" } }
+        }
+        if n == 0 { fail actas.Err { msg: "Codex se cerró sin responder (¿has iniciado sesión con «codex login»?)" } }
+        s.lines.push(bytes.view_of())
+    }
+}
+
+priv fn Server.answer(mut s: Server, id: i64) -> std.json.Value fails { actas.Err } {
+    loop {
+        let (got, r) = s.receive()?
+        if got == id { return r? }
+    }
+}
+
+priv fn Server.ask_tool(mut s: Server, tool: str, arguments: str) -> i64 fails { actas.Err } {
+    s.send("mcpServer/tool/call", "{\"server\":\"codex_apps\",\"threadId\":${json(s.thread)},\"tool\":${json("notion.$tool")},\"arguments\":$arguments}")?
+}
+
+/// What a tool returned. Some tools answer with data, others with the same data as text.
+pub fn tool_result(r: std.json.Value) -> std.json.Value fails { actas.Err } {
+    let text = if r.get_view("content") is .Some(c) && c.at_view(0) is .Some(first) { text_at(first, "text") } else { "" }
+    let parsed: std.json.Value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => .Null }
+    if r.get_view("isError") is .Some(e) && e.as_bool() == .Some(true) {
+        let why = text_at(parsed, "message")
+        fail actas.Err { msg: "Notion: ${if why.is_empty() { text } else { why }}" }
+    }
+    if r.get_view("structuredContent") is .Some(v) && v.is_object() { v.to_owned() } else { parsed }
+}
+
+priv fn no_notion(move e: actas.Err) -> actas.Err {
+    if e.msg == "Unknown tool" { actas.Err { msg: "Notion no está conectado en Codex. Conéctalo en las apps de Codex o de ChatGPT y vuelve a intentarlo." } } else { e }
+}
+
+priv fn Server.tool(mut s: Server, tool: str, arguments: str) -> std.json.Value fails { actas.Err } {
+    let id = s.ask_tool(tool, arguments)?
+    let r = try { s.answer(id)? } catch { e => fail no_notion(e) }
+    tool_result(r)?
+}
+
+// ---------- places ----------
+
+/// The place that `fetch` describes.
+pub fn place_of(v: std.json.Value) -> Option<Place> {
+    let kind = if v.get_view("metadata") is .Some(m) { text_at(m, "type") } else { "" }
+    let url = bare(text_at(v, "url"))
+    if url.is_empty() { return .None }
+    let title = text_at(v, "title").trim()
+    if title.is_empty() { title = "Sin título" }
+    match kind {
+        "page" => .Some(Place { url, title, kind: .Page, path: text_at(v, "path") })
+        "database" | "data_source" => .Some(Place { url, title, kind: .Database })
+        _ => .None
+    }
+}
+
+/// Asks for many places at once and returns them in order, databases first.
+priv fn Server.describe(mut s: Server, ids: [str]) -> Vec<Place> fails { actas.Err } {
+    let first = s.next + 1
+    for id in ids { let _ = s.ask_tool("fetch", "{\"id\":${json(id)}}")? }
+    let got: Vec<Option<Place>> = Vec.filled(ids.len, .None)
+    for _n in 0..ids.len {
+        let (id, r) = s.receive()?
+        if id < first || r is .Err(_) { continue }
+        // Something that can no longer be read is left out.
+        if r is .Ok(v) { got[(id - first).to_u64()] = try { place_of(tool_result(v)?) } catch { actas.Err { .. } => .None } }
+    }
+    let out: Vec<Place> = []
+    for kind in [PlaceKind.Database, PlaceKind.Page] {
+        for g in got { if g is .Some(p) && p.kind == kind && !out.any({ x => same_place(x, p) }) { out.push(p.clone()) } }
+    }
+    out
+}
+
+/// What to describe from a list of results. A recent page that is an entry of a database also
+/// suggests that database.
+pub fn candidates(results: std.json.Value) -> Vec<str> {
+    let (parents, own): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..results.len() {
+        let .Some(r) = results.at_view(i) else { continue }
+        let parent = text_at(r, "parent_data_source_url")
+        if !parent.is_empty() && !parents.contains(parent) { parents.push(parent) }
+        let url = bare(text_at(r, "url"))
+        if !url.is_empty() && !own.contains(url) { own.push(url) }
+    }
+    for u in own { parents.push(u.clone()) }
+    parents
+}
+
+/// Pages and databases that match; the recent ones without a query.
+priv fn find_places(c: actas.Notion, query: str) -> Vec<Place> needs { std.sys.Process } fails { actas.Err } {
+    let s = open_server(c.codex)?
+    defer s.close()
+    let list = if query.is_empty() { s.tool("notion-list-pages", "{\"source\":\"recent\",\"limit\":$SHOWN}")? } else {
+        s.tool("search", "{\"query\":${json(query)},\"page_size\":$SHOWN,\"max_highlight_length\":0}")?
+    }
+    s.describe(candidates(list.get("results") ?? .Null))?
+}
+
+// ---------- the page ----------
+
+/// Text that Notion must not read as Markdown.
+pub fn escape(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c < 128 && "\\*_`<>[]$~|".contains(std.text.from_scalar(c)) { out.push("\\") }
+        out.push_char(c)
+    }
+    // A dictated «1.» or «-» at the beginning would start a list.
+    let n: u64 = 0
+    while n < out.len() && std.text.is_ascii_digit(out.byte(n)) { n += 1 }
+    if n > 0 && n < out.len() && (out.byte(n) == '.' || out.byte(n) == ')') { return "${out[..n]}\\${out[n..]}" }
+    if ["#", "-", "+"].any({ m => out.starts_with(m) }) { return "\\$out" }
+    out
+}
+
+/// The page, in parts that fit in one call. `texts` are the cleaned turns; the empty ones are left out.
+pub fn page_parts(t: actas.Transcript, turns: [Turn], texts: [str]) -> Vec<str> needs { std.sys.Clock } {
+    let m = t.meeting
+    let part = "- Fecha: ${actas.local_time(m.started_at, "%Y-%m-%d %H:%M")}\n- Duración: ${actas.fmt_ms(m.duration_ms)}\n"
+    if m.platform is .Some(p) { part.push("- Plataforma: ${escape(p)}\n") }
+    if t.speakers.len() > 0 { part.push("- Participantes: ${escape(std.text.join([s.display_name().to_owned() for s in t.speakers], ", "))}\n") }
+    if t.marks.len() > 0 {
+        part.push("\n## Marcas\n\n")
+        for k in t.marks { part.push("- `${actas.fmt_ms(k.at_ms)}` ${escape(k.label)}\n") }
+    }
+    part.push("\n## Transcripción\n")
+    let out: Vec<str> = []
+    let who = ""
+    for i in 0..turns.len {
+        if texts[i].trim().is_empty() { continue }
+        if part.len() + texts[i].len() > PART { out.push(std.mem.take(mut part)) }
+        // Without the hesitations of the others, two turns of the same person can be together.
+        if who != turns[i].speaker || !turns[i].goes_on { part.push("\n**${escape(turns[i].speaker)}** `${actas.fmt_ms(turns[i].at_ms)}`\n") }
+        who = turns[i].speaker.clone()
+        part.push("\n${escape(texts[i].trim())}\n")
+    }
+    out.push(move part)
+    out
+}
+
+/// From what `fetch` says of a database: the collection that takes new entries, and its title property.
+pub fn collection_of(text: str) -> Option<(str, str)> {
+    let marker = "<data-source url=\"collection://"
+    let from = (text.find(marker) catch { NotFound => return .None }) + marker.len()
+    let to = text.find_from("\"", from) catch { NotFound => return .None }
+    let open = "<data-source-state>"
+    let a = (text.find_from(open, to) catch { NotFound => return .None }) + open.len()
+    let b = text.find_from("</data-source-state>", a) catch { NotFound => return .None }
+    let state = try { std.json.Value.parse(text[a..b])? } catch { std.json.Bad { .. } => return .None }
+    let .Some(schema) = state.get_view("schema") else { return .None }
+    let .Object { keys, values } = schema else { return .None }
+    for i in 0..keys.len() {
+        if text_at(values.get(i), "type") != "title" { continue }
+        let name = keys.get(i).clone()
+        // Notion reserves these two names.
+        if name.lower() == "id" || name.lower() == "url" { name = "userDefined:$name" }
+        return .Some((text[from..to].clone(), name))
+    }
+    .None
+}
+
+/// The first link in an answer, wherever it is.
+pub fn first_url(v: std.json.Value) -> str {
+    if v.is_object() && text_at(v, "url").starts_with("https://") { return text_at(v, "url") }
+    match v {
+        .Object { values, .. } => for i in 0..values.len() {
+            let u = first_url(values.get(i))
+            if !u.is_empty() { return u }
+        }
+        .List { items } => for i in 0..items.len() {
+            let u = first_url(items.get(i))
+            if !u.is_empty() { return u }
+        }
+        _ => {}
+    }
+    ""
+}
+
+/// Waits for an operation that Notion finishes on its own time.
+priv fn Server.settle(mut s: Server, move v: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { actas.Err } {
+    let .Some(task) = v.get_view("async_task") else { return v }
+    let id = text_at(task, "task_id")
+    if id.is_empty() { id = text_at(task, "id") }
+    for _n in 0..60 {
+        std.sys.Clock.sleep(std.time.millis(2000))
+        let now = s.tool("notion-get-async-task", "{\"task_id\":${json(id)}}")?
+        let state = if now.get_view("async_task") is .Some(t) { t.to_owned() } else { now.clone() }
+        match text_at(state, "status") {
+            "succeeded" => return now
+            "failed" => fail actas.Err { msg: "Notion no pudo guardar la página" }
+            _ => {}
+        }
+    }
+    fail actas.Err { msg: "Notion tardó demasiado en guardar la página" }
+}
+
+/// Creates the page and returns its link.
+priv fn Server.create(mut s: Server, place: Place, state: str, title: str, parts: [str]) -> str needs { std.sys.Clock } fails { actas.Err } {
+    let (parent, name) = if place.kind == .Database {
+        let .Some((id, name)) = collection_of(state) else { fail actas.Err { msg: "no pude leer las propiedades de «${place.title}»" } }
+        ("{\"data_source_id\":${json(id)}}", name)
+    } else { ("{\"page_id\":${json(page_id(place.url))}}", "title") }
+    let page = "{\"properties\":{${json(name)}:${json(title)}},\"content\":${json(parts[0])}}"
+    let made = s.tool("notion-create-pages", "{\"parent\":$parent,\"allow_async\":false,\"pages\":[$page]}")?
+    let url = first_url(s.settle(move made)?)
+    if url.is_empty() { fail actas.Err { msg: "Notion no devolvió el enlace de la página" } }
+    for i in 1..parts.len {
+        try {
+            let more = s.tool("notion-update-page", "{\"page_id\":${json(page_id(url))},\"command\":\"insert_content\",\"allow_async\":false,\"content\":${json(parts[i])}}")?
+            let _ = s.settle(move more)?
+        } catch { actas.Err { msg } => fail actas.Err { msg: "la página $url quedó incompleta: $msg" } }
+    }
+    url
+}
+
+// ---------- commands ----------
+
+/// Saves how the export goes and tells the window.
+priv fn note(dir: str, id: str, e: Export) needs { Shell } {
+    // The meeting may have been deleted meanwhile.
+    if !actas.exists(dir) { return }
+    let _ = try actas.write_file("$dir/notion.json", std.json.encode(e))
+    let _ = tell_ui("notion-export $id")
+}
+
+priv fn cleaned(c: actas.Notion, dir: str, id: str, mut e: Export, before: Vec<str>) -> Cleaned needs { Shell, std.tasks.Tasks } fails { actas.Err } {
+    let path = "$dir/transcript-clean.json"
+    let old: Option<Cleaned> = try { .Some(std.json.decode<Cleaned>(actas.read_file(path)?)?) } catch { actas.Err { .. } => .None, std.json.Bad { .. } => .None }
+    if move old is .Some(x) && x.model == c.model && x.instructions == c.instructions && x.before == before { return x }
+    let desk = open_desk()?
+    defer { let _ = try std.sys.Fs.remove_tree(desk) }
+    let new = Cleaned { model: c.model.clone(), instructions: c.instructions.clone(), before: before.clone(), after: [], kept: 0 }
+    let chunks = chunks_of(before)
+    let at: u64 = 0
+    while at < chunks.len() {
+        e.progress = at.to_f32() / chunks.len().to_f32()
+        note(dir, id, e)
+        let to = std.num.min(at + AT_ONCE, chunks.len())
+        let (after, kept) = clean(c, desk, before, chunks.view_of()[at..to])?
+        for t in after { new.after.push(t.clone()) }
+        new.kept += kept
+        at = to
+    }
+    if actas.exists(dir) { actas.write_file(path, std.json.encode(new))? }
+    new
+}
+
+/// Cleans a meeting and saves it in Notion.
+priv fn send(id: str, url: str) needs { Shell, std.tasks.Tasks } fails { actas.Err } {
+    let c = actas.load_config().notion
+    let t = {
+        let db = open_library()?
+        defer db.close()
+        actas.load_transcript(db, id)?
+    }
+    let .Some(t) = t else { fail actas.Err { msg: "esa reunión no existe" } }
+    if t.segments.is_empty() { fail actas.Err { msg: "todavía no hay transcripción" } }
+    let dir = t.meeting.dir.clone()
+    if load_export(dir) is .Some(old) && old.step == .Running { fail actas.Err { msg: "esa reunión ya se está exportando" } }
+    let e = Export { pid: std.sys.Process.pid(), stage: "Comprobando el destino" }
+    for p in remembered() { if bare(p.url) == bare(url) { e.place = p.title.clone() } }
+    note(dir, id, e)
+    let r: Result<u64, actas.Err> = try {
+        let s = open_server(c.codex)?
+        defer s.close()
+        // Before spending on the cleanup.
+        let target = s.tool("fetch", "{\"id\":${json(url)}}")?
+        let .Some(place) = place_of(target) else { fail actas.Err { msg: "no encontré ese destino en Notion" } }
+        e.place = place.title.clone()
+        e.stage = "Limpiando la transcripción"
+        let turns = turns_of(t)
+        let text = cleaned(c, dir, id, mut e, [x.text.clone() for x in turns])?
+        e.stage = "Guardando en Notion"
+        e.progress = 1.0
+        note(dir, id, e)
+        e.url = s.create(place, text_at(target, "text"), t.meeting.title, page_parts(t, turns, text.after))?
+        remember(place)?
+        text.kept
+    }
+    match r {
+        .Ok(kept) => {
+            e.step = .Done
+            note(dir, id, e)
+            let same = if kept > 0 { " $kept intervención(es) se guardaron sin limpiar." } else { "" }
+            let _ = try actas.request(.Notify { title: "Transcripción guardada en Notion", body: "«${t.meeting.title}» está en «${e.place}».$same" })
+            actas.print("${e.url}\n")
+        }
+        .Err(x) => {
+            e.step = .Failed
+            e.error = x.msg.clone()
+            note(dir, id, e)
+            let _ = try actas.request(.Notify { title: "No se pudo exportar a Notion", body: "«${t.meeting.title}»: ${x.msg}" })
+            fail x
+        }
+    }
+}
+
+/// Lists places; for the window, it leaves them in a file.
+priv fn find(query: str, for_ui: bool) needs { Shell } fails { actas.Err } {
+    let r = try find_places(actas.load_config().notion, query)
+    if for_ui {
+        let found = Found { query: query.clone() }
+        match move r { .Ok(p) => found.places = p, .Err(e) => found.error = e.msg }
+        actas.write_file(found_file(), std.json.encode(found))?
+        let _ = tell_ui("notion-found")
+        return
+    }
+    for p in r? { actas.print("${p.url}  ${if p.kind == .Database { "base de datos" } else { "página       " }}  ${p.title}${if p.path.is_empty() { "" } else { " · ${p.path}" }}\n") }
+}
+
+/// `notion find [--ui] [TEXT]` and `notion send ID LINK`.
+fn run_notion(args: [str]) needs { Shell, std.tasks.Tasks } fails { actas.Err } {
+    let what = if args.len > 0 { args[0].clone() } else { "" }
+    match what {
+        "find" => {
+            let for_ui = args.len > 1 && args[1] == "--ui"
+            find(std.text.join(args[if for_ui { 2 } else { 1 }..].to_vec(), " ").trim(), for_ui)?
+        }
+        "send" => if args.len == 3 { send(args[1], args[2])? } else { fail actas.Err { msg: "uso: actas notion send ID ENLACE" } }
+        _ => fail actas.Err { msg: "uso: actas notion find [TEXTO] | actas notion send ID ENLACE" }
+    }
+}

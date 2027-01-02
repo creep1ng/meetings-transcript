@@ -8,14 +8,16 @@ Uso:
   actas                      Abre la ventana principal
   actas popover              Abre/cierra el panel de grabación
   actas status [--json]      Estado del demonio
-  actas start [--video] [--title T]
+  actas start [--title T]
   actas stop | toggle | pause
   actas mark [ETIQUETA]
   actas transcribe ID        Vuelve a transcribir una reunión
   actas list                 Lista las reuniones
   actas export ID [md|txt|srt|json]
+  actas notion find [TEXTO]  Busca páginas y bases de datos de Notion
+  actas notion send ID ENLACE  Limpia la transcripción con Codex y la guarda ahí
   actas models               Estado de los modelos
-  actas models download      Descarga los modelos que falten (única operación con red)
+  actas models download      Descarga los modelos que falten
 "#
 
 pub layer Shell = { actas.Sqlite, actas.Socket, actas.Host, std.sys.SystemProcess }
@@ -117,7 +119,7 @@ priv fn download_models(yes: bool) needs { Shell } fails { actas.Err } {
     actas.print("Se descargarán ${missing.len()} fichero(s), unos $total MB:\n")
     for f in missing { actas.print("  ${f.dest}  ←  ${f.url}\n") }
     if !yes {
-        actas.print("Esta es la única operación de Actas que usa la red. ¿Continuar? [s/N] ")
+        actas.print("¿Continuar? [s/N] ")
         let line = std.bytes.Bytes.new()
         let _ = try std.sys.Stdio.read_in(mut line)
         let answer = std.text.from_utf8_lossy(line.view_of()).trim().lower()
@@ -143,12 +145,13 @@ priv fn has(args: [str], flag: str) -> bool { args.find_index({ a => a == flag }
 
 priv fn id_of(args: [str]) -> str fails { actas.Err } { if args.len > 1 { args[1].clone() } else { fail actas.Err { msg: "falta el ID" } } }
 
-priv fn run_cli(args: [str]) needs { Shell } fails { actas.Err } {
+priv fn run_cli(args: [str]) needs { Shell, std.tasks.Tasks } fails { actas.Err } {
     let rest = args[1..]
     let request: actas.Request = match args[0] {
         "status" => return status(has(args, "--json"))?
         "list" => return list()?
         "export" => return export(id_of(args)?, if rest.len > 1 { rest[1] } else { "md" })?
+        "notion" => return run_notion(rest)?
         "models" => {
             if !has(args, "download") {
                 for f in model_files(actas.load_config().transcription) { actas.print("${if actas.exists(f.dest) { "✓" } else { "✗" }} ${f.dest}\n") }
@@ -163,7 +166,7 @@ priv fn run_cli(args: [str]) needs { Shell } fails { actas.Err } {
         "start" => {
             let title: Option<str> = .None
             if rest.find_index({ a => a == "--title" }) is .Some(i) && i + 1 < rest.len { title = .Some(rest[i + 1].clone()) }
-            .Start { title, video: has(args, "--video") }
+            .Start(title)
         }
         "stop" => .Stop
         "toggle" => .Toggle
@@ -176,7 +179,7 @@ priv fn run_cli(args: [str]) needs { Shell } fails { actas.Err } {
 }
 
 /// Return the requested window only when no window process took the request.
-pub fn dispatch() -> Option<str> needs { Shell } fails { actas.Err } {
+pub fn dispatch() -> Option<str> needs { Shell, std.tasks.Tasks } fails { actas.Err } {
     let args = std.os.args()
     let first = if args.len() > 0 { args[0].clone() } else { "" }
     let line = match first {

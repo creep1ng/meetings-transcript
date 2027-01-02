@@ -104,14 +104,6 @@ pub fn draw_settings(a: App, mut v: ui.View<Msg>) {
                 item(mut v, "No sugerir con estas apps", "", p, { mut v => removable(mut v, s.cfg.detection.muted_apps, "Ninguna.", .Muted, p) })
 
                 section(mut v, "Captura", p)
-                item(mut v, "Codificador de vídeo", "Automático prueba NVENC, después VA-API y por último software. Cámbialo si un reproductor no abre las grabaciones.", p, { mut v => choice(mut v, s, .Encoder, 320.0, p) })
-                item(mut v, "Fotogramas por segundo", "", p, { mut v => choice(mut v, s, .Fps, 160.0, p) })
-                item(mut v, "Recordar la ventana elegida", "El portal no vuelve a preguntar qué capturar.", p, { mut v =>
-                    v.row("both", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                        flip(mut v, a, "Recordar la ventana elegida", .RememberSource)
-                        button(mut v, "forget", "Elegir otra ventana", .Plain, p, .Set(.Forget))
-                    }
-                })
                 item(mut v, "Micrófono", "Nombre de la fuente de PulseAudio/PipeWire; vacío = la predeterminada. Pista «Yo».", p, { mut v => entry(mut v, a, .Mic, "Predeterminado") })
                 item(mut v, "Audio del sistema", "Vacío = monitor de la salida predeterminada. Pista «los demás».", p, { mut v => entry(mut v, a, .Monitor, "Predeterminado") })
 
@@ -123,11 +115,11 @@ pub fn draw_settings(a: App, mut v: ui.View<Msg>) {
                 item(mut v, "Voces", "Solo en este equipo.", p, { mut v => draw_voices(a, mut v) })
                 item(mut v, "Umbral de reconocimiento", "Más alto = menos falsos positivos; por debajo, el hablante queda como desconocido.", p, { mut v => choice(mut v, s, .Threshold, 160.0, p) })
 
-                section(mut v, "Resumen → Notion (Codex)", p)
-                para(mut v, "leaves", "La transcripción sale del equipo hacia Codex/OpenAI y Notion. Solo cuando pulses el botón.", p.warning)
-                item(mut v, "Terminal", "Programa y argumentos.", p, { mut v => entry(mut v, a, .Terminal, "kitty") })
+                section(mut v, "Exportar a Notion", p)
+                para(mut v, "leaves", "El texto sale del equipo hacia Codex (OpenAI) y Notion, solo cuando lo exportas. El audio, nunca. Usa la conexión con Notion de tu cuenta de Codex.", p.warning)
+                item(mut v, "Modelo de limpieza", "De los que ofrece Codex. Para limpiar basta uno barato.", p, { mut v => entry(mut v, a, .Model, "gpt-6-luna") })
+                item(mut v, "Instrucciones de limpieza", "Vacío = las de Actas: corregir puntuación y quitar muletillas y repeticiones, sin resumir.", p, { mut v => entry(mut v, a, .Instructions, "Las de Actas") })
                 item(mut v, "Orden de Codex", "", p, { mut v => entry(mut v, a, .Codex, "codex") })
-                item(mut v, "Primer mensaje", "{title} y {transcript} se sustituyen. El destino en Notion se decide en el chat.", p, { mut v => entry(mut v, a, .Prompt, "") })
 
                 section(mut v, "Almacenamiento", p)
                 item(mut v, "Carpeta de grabaciones", "", p, { mut v => entry(mut v, a, .Recordings, "") })

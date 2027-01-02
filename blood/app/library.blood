@@ -2,10 +2,14 @@
 namespace app
 
 const SIDEBAR_W: f32 = 250.0
+/// Text of a place in the dialog of Notion.
+const PLACE_W: f32 = 370.0
 
 /// Where the transcript is, to scroll it from the main loop.
 pub fn transcript_id() -> ui.Id { ui.key("root").child("page").child("body").child("detail").child("transcript") }
-pub fn edit_field() -> ui.Id { ui.key("root").child("dialog").child("center").child("middle").child("panel").child("edit") }
+priv fn panel_id() -> ui.Id { ui.key("root").child("dialog").child("center").child("middle").child("panel") }
+pub fn edit_field() -> ui.Id { panel_id().child("edit") }
+pub fn find_field() -> ui.Id { panel_id().child("find").child("edit") }
 
 /// Days since 1970 of a local date.
 priv fn day_of(ms: i64) -> std.time.Date needs { std.sys.Clock } {
@@ -39,8 +43,7 @@ priv fn draw_record(a: App, mut v: ui.View<Msg>) {
             button(mut v, "stop", "■ Detener", .Danger, p, .Ask(.Stop))
         }
     }
-    button(mut v, "rec", "● Grabar", .Danger, p, .Ask(.Start { title: .None, video: false }), !a.offline)
-    button(mut v, "rec-video", "Con pantalla", .Ghost, p, .Ask(.Start { title: .None, video: true }), !a.offline)
+    button(mut v, "rec", "● Grabar", .Danger, p, .Ask(.Start(.None)), !a.offline)
 }
 
 priv fn draw_bar(a: App, mut v: ui.View<Msg>) {
@@ -70,12 +73,12 @@ priv fn hint(mut v: ui.View<Msg>) -> str {
     if id.is_none() { return "" }
     let (bar, head) = (ui.key("root").child("page").child("bar"), ui.key("root").child("page").child("body").child("detail").child("head"))
     for (key, tip) in [
-        ("rec", "Grabar el audio de la reunión"), ("rec-video", "Grabar también la pantalla (abre el selector del portal)"),
+        ("rec", "Grabar el audio de la reunión"),
         ("settings", "Ajustes"), ("close", "Cerrar la ventana; el servicio sigue en marcha"),
     ] { if id == bar.child(key) || id == bar.child(key).child("hit") { return tip.clone() } }
     for (key, tip) in [
-        ("title", "Renombrar la reunión"), ("codex", "Abre Codex con la transcripción (sale del equipo; siempre pide confirmación)"),
-        ("export", "Guarda Markdown, TXT, SRT y JSON junto a la grabación"), ("video", "Abrir la grabación en el reproductor"),
+        ("title", "Renombrar la reunión"), ("notion", "Limpia la transcripción con Codex y la guarda donde elijas (el texto sale del equipo)"),
+        ("export", "Guarda Markdown, TXT, SRT y JSON junto a la grabación"),
         ("folder", "Abrir la carpeta"), ("again", "Volver a transcribir (p. ej. tras guardar voces)"), ("delete", "Borrar"),
     ] { if id == head.child(key) || id == head.child(key).child("hit") { return tip.clone() } }
     ""
@@ -219,6 +222,24 @@ priv fn draw_banner(a: App, m: actas.Meeting, w: f32, mut v: ui.View<Msg>) {
     }
 }
 
+/// The export to Notion: what it is doing, where it left the page, or why it failed.
+priv fn draw_export(e: commands.Export, w: f32, p: Palette, mut v: ui.View<Msg>) {
+    match e.step {
+        .Running => v.col("export", ui.Box { gap: 4.0 }) { mut v =>
+            text(mut v, "stage", "${e.stage}…${if e.progress > 0.0 { " · ${commands.percent(e.progress)}" } else { "" }}${if e.place.is_empty() { "" } else { " · hacia «${e.place}»" }}", p.muted)
+            meter(mut v, "bar", e.progress, w, p.primary, p)
+        }
+        .Done => v.row("export", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            para(mut v, "where", "✓ Guardada en Notion, en «${e.place}»", p.muted)
+            button(mut v, "open", "Ver en Notion", .Ghost, p, .OpenPage)
+        }
+        .Failed => v.row("export", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            para(mut v, "why", "No se pudo exportar: ${e.error}", p.danger)
+            button(mut v, "retry", "Reintentar", .Plain, p, .Open(.Notion))
+        }
+    }
+}
+
 priv fn draw_transcript(a: App, d: actas.Transcript, mut v: ui.View<Msg>) {
     let p = a.p
     for i in 0..d.segments.len() {
@@ -293,6 +314,7 @@ priv fn draw_detail(a: App, mut v: ui.View<Msg>) {
         return v.row("detail", ui.Box { pad: ui.Insets.all(24.0) }) { mut v => para(mut v, "none", if a.db_error.is_empty() { "Selecciona una reunión." } else { "No se pudo abrir la biblioteca: ${a.db_error}" }, p.muted) }
     }
     let m = d.meeting
+    let exporting = if a.export is .Some(e) { e.step == .Running } else { false }
     let (done, busy) = (m.status == .Done, m.status == .Recording || m.status == .Transcribing)
     let w = std.num.max(v.width() - SIDEBAR_W - 1.0 - 32.0, 300.0)
     v.col("detail", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
@@ -300,9 +322,8 @@ priv fn draw_detail(a: App, mut v: ui.View<Msg>) {
             let title = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(p.fg), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
             v.button_box("title", m.title, .Fill, .Fixed(BUTTON_H), title, .Open(.RenameMeeting(m.id.clone())))
             v.cursor(.Pointer)
-            button(mut v, "codex", "✦ Resumen → Notion", .Plain, p, .Open(.Codex), done)
+            button(mut v, "notion", "↑ Exportar a Notion", .Plain, p, .Open(.Notion), done && !exporting)
             button(mut v, "export", "↓ Exportar", .Plain, p, .Export, done)
-            button(mut v, "video", "Vídeo", .Ghost, p, .Video, a.has_video && !busy)
             icon_button(mut v, "folder", .Folder, "Abrir carpeta", p, .Folder)
             icon_button(mut v, "again", .Again, "Volver a transcribir", p, .Ask(.Transcribe(m.id.clone())), !busy)
             icon_button(mut v, "delete", .Trash, "Borrar", p, .Open(.DeleteMeeting { id: m.id.clone(), title: m.title.clone() }), !busy)
@@ -312,9 +333,9 @@ priv fn draw_detail(a: App, mut v: ui.View<Msg>) {
             if m.platform is .Some(x) { pill(mut v, "platform", x, p.muted, p) }
             if m.model is .Some(x) { pill(mut v, "model", x, p.muted, p) }
             pill(mut v, "people", "${d.speakers.len()} hablantes", p.muted, p)
-            if m.has_video { pill(mut v, "video", "con vídeo", p.muted, p) }
         }
         draw_banner(a, m, w, mut v)
+        if a.export is .Some(e) { draw_export(e, w, p, mut v) }
         draw_timeline(a, d, w, mut v)
         v.row("play", ui.Box { gap: 12.0, align: .Center }) { mut v =>
             icon_button(mut v, "run", if a.playing { .Pause } else { .Play }, if a.playing { "Pausar" } else { "Reproducir" }, p, .TogglePlay, !busy)
@@ -357,8 +378,33 @@ priv fn wording(d: Dialog) -> (str, str, str) {
         .RenameVoice(_) => ("Renombrar voz", "", "Guardar")
         .DeleteMeeting { title, .. } => ("¿Borrar «$title»?", "Se borran la grabación, el audio y la transcripción. No se puede deshacer.", "Borrar")
         .DeleteVoice { name, .. } => ("¿Borrar la voz «$name»?", "Se borra su huella. Las reuniones donde aparecía vuelven a mostrar «Hablante N».", "Borrar")
-        .Codex => ("Resumir con Codex y guardar en Notion", "Se abrirá Codex en una terminal con esta transcripción. El texto saldrá de tu equipo hacia OpenAI y, si lo pides en la conversación, hacia Notion. La grabación y el audio no se envían.", "Abrir Codex")
-        .Download(mb) => ("Descargar modelos", "Se descargarán unos $mb MB desde Hugging Face y GitHub. Es la única operación de Actas que usa la red; tus grabaciones no salen del equipo.", "Descargar")
+        .Notion => ("Exportar a Notion", "Codex limpia la transcripción (puntuación, muletillas y repeticiones; no la resume) y Actas la guarda donde elijas. El texto sale de tu equipo hacia OpenAI y Notion; el audio, no.", "Exportar")
+        .Download(mb) => ("Descargar modelos", "Se descargarán unos $mb MB desde Hugging Face y GitHub. Tus grabaciones no salen del equipo.", "Descargar")
+    }
+}
+
+/// Search in Notion and the places to choose from.
+priv fn draw_places(a: App, mut v: ui.View<Msg>) {
+    let p = a.p
+    v.row("find", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        field(mut v, "edit", "Buscar una página o base de datos…", a.edit, p, { move s => .Edit(s) })
+        button(mut v, "go", "Buscar", .Plain, p, .FindPlaces)
+    }
+    let st = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(p.border) })
+    v.scroll("places", ui.Box { h: .Fixed(250.0), gap: 2.0, style: st, pad: ui.Insets.all(4.0) }) { mut v =>
+        for i in 0..a.places.len() {
+            let x = a.places[i]
+            let st = clickable(mut v, p, a.place == .Some(i))
+            v.col_at("place", i, ui.Box { gap: 1.0, style: st }) { mut v =>
+                v.on_click(.PickPlace(i))
+                v.cursor(.Pointer)
+                clipped(mut v, "title", x.title, PLACE_W, p.fg, 13.0, ui.FACE_MEDIUM)
+                clipped(mut v, "kind", "${if x.kind == .Database { "Base de datos" } else { "Página" }}${if x.path.is_empty() { "" } else { " · ${x.path}" }}", PLACE_W, p.muted, 12.0, ui.FACE_REGULAR)
+            }
+        }
+        v.row("state", ui.Box { pad: ui.Insets.all(8.0) }) { mut v =>
+            if !a.find_error.is_empty() { para(mut v, "error", a.find_error, p.danger) } else if a.finding { text(mut v, "wait", "Buscando en Notion…", p.muted) } else if a.places.is_empty() { text(mut v, "none", "Sin resultados.", p.muted) }
+        }
     }
 }
 
@@ -378,12 +424,13 @@ priv fn draw_dialog(a: App, d: Dialog, mut v: ui.View<Msg>) {
                 v.col("panel", ui.Box { style: st, w: .Fixed(440.0), gap: 14.0 }) { mut v =>
                     v.describe_dialog()
                     v.key(.Escape, ui.Mods {}, .Cancel)
-                    v.key(.Enter, ui.Mods {}, .Accept)
+                    // In the dialog of Notion, text that was not looked for yet goes first.
+                    v.key(.Enter, ui.Mods {}, if d == .Notion && a.edit.trim() != a.asked { .FindPlaces } else { .Accept })
                     para(mut v, "title", title, p.fg, 16.0, ui.FACE_SEMIBOLD)
-                    if body.is_empty() { field(mut v, "edit", "Nombre", a.edit, p, { move s => .Edit(s) }) } else { para(mut v, "body", body, p.muted) }
+                    if d == .Notion { para(mut v, "body", body, p.muted); draw_places(a, mut v) } else if body.is_empty() { field(mut v, "edit", "Nombre", a.edit, p, { move s => .Edit(s) }) } else { para(mut v, "body", body, p.muted) }
                     v.row("actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
                         button(mut v, "cancel", "Cancelar", .Plain, p, .Cancel)
-                        button(mut v, "ok", ok, if d is .DeleteMeeting { .. } | .DeleteVoice { .. } { .Danger } else { .Primary }, p, .Accept)
+                        button(mut v, "ok", ok, if d is .DeleteMeeting { .. } | .DeleteVoice { .. } { .Danger } else { .Primary }, p, .Accept, d != .Notion || a.place is .Some(_))
                     }
                 }
             }

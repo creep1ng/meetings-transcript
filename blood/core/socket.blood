@@ -8,7 +8,7 @@ pub shareable extern service Socket {
     /// Whether somebody is waiting to be accepted.
     fn waiting(listener: i32) -> bool = "actas_sock_waiting"
     /// Bytes read, 0 when nothing arrived in time, -1 when the other side is gone.
-    fn recv(fd: i32, mut dst: [u8], mut passed: i32, timeout_ms: i32) -> i64 = "actas_sock_recv"
+    fn recv(fd: i32, mut dst: [u8], timeout_ms: i32) -> i64 = "actas_sock_recv"
     fn send(fd: i32, src: [u8]) -> bool = "actas_sock_send"
     fn close(fd: i32) = "actas_sock_close"
     fn uid() -> u32 = "actas_uid"

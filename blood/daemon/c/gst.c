@@ -25,12 +25,6 @@ static size_t copy(char *dst, size_t cap, const char *src) {
 
 bool actas_gst_init(void) { return gst_init_check(nullptr, nullptr, nullptr); }
 
-static bool has(const char *element) {
-    GstElementFactory *f = gst_element_factory_find(element);
-    if (f) gst_object_unref(f);
-    return f;
-}
-
 // The time of GStreamer's system clock, which is the same in every process.
 uint64_t actas_gst_now(void) {
     struct timespec t;
@@ -38,8 +32,8 @@ uint64_t actas_gst_now(void) {
     return t.tv_sec * (uint64_t)1000000000 + t.tv_nsec;
 }
 
-// Builds a pipeline on the system clock. Two pipelines with the same `base` share a time line. On
-// failure returns null and leaves the reason in `err`.
+// Builds a pipeline on the system clock, whose time line begins at `base`. On failure returns null and
+// leaves the reason in `err`.
 static GstElement *build(const char *desc, GstClockTime base, char *err, size_t cap, size_t *err_len) {
     GError *e = nullptr;
     GstElement *p = gst_parse_launch(desc, &e);
@@ -118,9 +112,9 @@ static int drain(GstElement *p, uint32_t timeout_ms, double *mic, double *system
 
 // ---------- the capture process ----------
 
-typedef enum { HAS, BUILD, PLAY, FINISH, FREE, RUNNING, POLL } Op;
+typedef enum { BUILD, PLAY, FINISH, FREE, RUNNING, POLL } Op;
 
-// A request; the name of an element or the description of a pipeline follows.
+// A request; for `BUILD`, the description of the pipeline follows.
 typedef struct {
     Op op;
     uint64_t arg;
@@ -147,7 +141,6 @@ static const Answer NOTHING = {.mic = NAN, .system = NAN};
 static Answer run(Capture *c, Ask q, const char *text) {
     Answer a = NOTHING;
     switch (q.op) {
-    case HAS: a.value = has(text); break;
     case BUILD:
         c->pipeline = build(text, q.arg, a.text, sizeof a.text, &a.text_len);
         a.value = c->pipeline != nullptr;
@@ -202,9 +195,9 @@ static void leave(Capture *c) {
     while (waitpid(c->pid, nullptr, 0) < 0 && errno == EINTR) {}
 }
 
-// Starts the process; it inherits `pass`, unless it is -1. Stopping the service signals the whole
-// group, so the child ignores that and ends with its socket, once the files are closed.
-static bool enter(Capture *c, int pass) {
+// Starts the process. Stopping the service signals the whole group, so the child ignores that and ends
+// with its socket, once the files are closed.
+static bool enter(Capture *c) {
     extern char **environ;
     char *argv[] = {"actasd", "--capture", nullptr};
     int ends[2];
@@ -219,7 +212,6 @@ static bool enter(Capture *c, int pass) {
     sigaddset(&held, SIGINT);
     posix_spawn_file_actions_init(&files);
     posix_spawn_file_actions_adddup2(&files, ends[1], STDIN_FILENO);
-    if (pass >= 0) posix_spawn_file_actions_adddup2(&files, pass, pass); // Clears close-on-exec.
     posix_spawnattr_init(&attr);
     posix_spawnattr_setsigmask(&attr, &held);
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
@@ -235,7 +227,7 @@ static bool enter(Capture *c, int pass) {
 // A process that dies, or does not answer in five seconds, is given up: everything fails from then on.
 static Answer ask(Capture *c, Op op, uint64_t arg, const char *text) {
     Ask q = {op, arg};
-    if (c->pipeline || (op <= BUILD && gst_is_initialized())) return run(c, q, text);
+    if (c->pipeline || (op == BUILD && gst_is_initialized())) return run(c, q, text);
     if (c->fd >= 0) {
         struct iovec parts[] = {{&q, sizeof q}, {(void *)text, strlen(text)}};
         struct msghdr m = {.msg_iov = parts, .msg_iovlen = 2};
@@ -254,17 +246,10 @@ static Answer ask(Capture *c, Op op, uint64_t arg, const char *text) {
     return a;
 }
 
-bool actas_gst_has(const char *element) {
-    Capture c;
-    bool found = enter(&c, -1) && ask(&c, HAS, 0, element).value;
-    leave(&c);
-    return found;
-}
-
-Capture *actas_gst_build(const char *desc, uint64_t base, int pass, char *err, size_t cap, size_t *err_len) {
+Capture *actas_gst_build(const char *desc, uint64_t base, char *err, size_t cap, size_t *err_len) {
     Capture *c = g_new0(Capture, 1);
     Answer a = NOTHING;
-    if (enter(c, pass)) a = ask(c, BUILD, base, desc);
+    if (enter(c)) a = ask(c, BUILD, base, desc);
     else a.text_len = copy(a.text, sizeof a.text, "no se pudo iniciar el proceso de captura");
     if (a.value) return c;
     *err_len = copy(err, cap, a.text);
