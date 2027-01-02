@@ -3,7 +3,7 @@
 namespace launcher
 
 pub fn main() -> u8 {
-    provide { commands.Shell, std.sys.ProcSys } {
+    provide { commands.Shell, std.sys.ProcSys, std.tasks.PoolTasks } {
         try {
             if commands.dispatch()? is .Some(arg) {
                 let exe = std.sys.Process.self_path()?

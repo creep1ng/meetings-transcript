@@ -19,6 +19,8 @@ pub enum Request {
     /// Queue (or re-queue) a meeting for transcription.
     Transcribe { pub meeting_id: str }
     ReloadConfig
+    /// Show a notification: what runs in the background has no window to say how it ended.
+    Notify { pub title: str, pub body: str }
     Subscribe
     /// Push `Event.Levels` too while recording, for a meter on screen.
     Levels { pub on: bool }

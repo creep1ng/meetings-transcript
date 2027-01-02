@@ -8,7 +8,7 @@ pub enum Choice { OnDetect, Device, Threshold }
 pub enum Flag { PipewireMic, WindowTitle }
 /// Position in `Settings.texts`.
 @derive(Copy, Eq)
-pub enum Text { Apps, Mic, Monitor, Terminal, Codex, Prompt, Recordings }
+pub enum Text { Apps, Mic, Monitor, Codex, Model, Instructions, Recordings }
 @derive(Copy, Eq)
 pub enum Names { AutoRecord, Muted }
 
@@ -40,11 +40,11 @@ pub struct Settings {
     pub missing: u64 = 0
 }
 
-priv fn Text.at(t: Text) -> u64 { match t { .Apps => 0, .Mic => 1, .Monitor => 2, .Terminal => 3, .Codex => 4, .Prompt => 5, .Recordings => 6 } }
+priv fn Text.at(t: Text) -> u64 { match t { .Apps => 0, .Mic => 1, .Monitor => 2, .Codex => 3, .Model => 4, .Instructions => 5, .Recordings => 6 } }
 
 pub fn Settings.load(move cfg: actas.Config) -> Settings needs { std.sys.Fs } {
     let s = Settings {
-        texts: [std.text.join(cfg.detection.apps, ", "), cfg.capture.mic_device.clone(), cfg.capture.monitor_device.clone(), command_line(cfg.summary.terminal), cfg.summary.codex.clone(), cfg.summary.prompt.clone(), cfg.storage.recordings_dir.clone()],
+        texts: [std.text.join(cfg.detection.apps, ", "), cfg.capture.mic_device.clone(), cfg.capture.monitor_device.clone(), cfg.notion.codex.clone(), cfg.notion.model.clone(), cfg.notion.instructions.clone(), cfg.storage.recordings_dir.clone()],
         cfg: move cfg,
     }
     s.check_models()
@@ -100,20 +100,6 @@ pub fn Settings.set(mut s: Settings, move x: Setting) {
     s.dirty = true
 }
 
-/// A command on one line; the arguments with spaces go in quotes.
-pub fn command_line(words: [str]) -> str { std.text.join([if w.is_empty() || w.contains(" ") { "\"$w\"" } else { w.clone() } for w in words], " ") }
-
-/// The inverse of [[command_line]].
-pub fn command_words(line: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let quoted = false
-    for part in line.split("\"") {
-        if quoted { out.push(part.clone()) } else { for w in part.split_whitespace() { out.push(w.clone()) } }
-        quoted = !quoted
-    }
-    out
-}
-
 /// Reads the text fields into the configuration.
 pub fn Settings.collect(mut s: Settings) {
     let words: Vec<str> = []
@@ -121,9 +107,9 @@ pub fn Settings.collect(mut s: Settings) {
     s.cfg.detection.apps = move words
     s.cfg.capture.mic_device = s.text(.Mic).trim().clone()
     s.cfg.capture.monitor_device = s.text(.Monitor).trim().clone()
-    s.cfg.summary.terminal = command_words(s.text(.Terminal).to_owned())
-    s.cfg.summary.codex = s.text(.Codex).trim().clone()
-    s.cfg.summary.prompt = s.text(.Prompt).trim().clone()
+    if !s.text(.Codex).trim().is_empty() { s.cfg.notion.codex = s.text(.Codex).trim().clone() }
+    if !s.text(.Model).trim().is_empty() { s.cfg.notion.model = s.text(.Model).trim().clone() }
+    s.cfg.notion.instructions = s.text(.Instructions).trim().clone()
     if !s.text(.Recordings).trim().is_empty() { s.cfg.storage.recordings_dir = s.text(.Recordings).trim().clone() }
 }
 

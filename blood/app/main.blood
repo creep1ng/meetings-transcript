@@ -75,7 +75,7 @@ priv fn run_ui(arg: str) needs { Desk, ui.WindowHost } fails { actas.Err } {
 }
 
 pub fn main() -> u8 {
-    provide { Desk, ui.WindowHost } {
+    provide { Desk, ui.WindowHost, std.tasks.PoolTasks } {
         try {
             if commands.dispatch()? is .Some(arg) { run_ui(arg)? }
             0

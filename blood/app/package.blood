@@ -1,7 +1,7 @@
 /// `actas`: the main window, the recording panel and the command line.
 Package {
     name: "app"
-    caps: [.Env, .Fs, .Clock, .Net, .Stdio, .Process]
+    caps: [.Env, .Fs, .Clock, .Net, .Stdio, .Process, .Scheduler]
     deps: [
         Dep { name: "actas", source: .Path { path: "../core" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio], allow_ffi: true },
         Dep { name: "commands", source: .Path { path: "../commands" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio, .Process] },

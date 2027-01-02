@@ -5,7 +5,7 @@ Mockup aceptado: [`docs/mockups/gui-mockup.html`](mockups/gui-mockup.html) (2026
 ## Requisito base
 
 Toda la grabación y la transcripción se hacen en local. La única excepción es el
-resumen enviado a Notion (ver más abajo), que es una acción manual.
+transcripción que se exporta a Notion (ver [más abajo](#exportar-a-notion-2027-01-01)), que es una acción manual.
 
 ## Decisiones
 
@@ -78,4 +78,20 @@ Lo que sigue sustituye a las decisiones anteriores.
 | Versión en Rust | Se elimina, junto con los guiones que la comparaban con Blood. Los ficheros de instalación y el widget pasan a `blood/`. | Duplicaba la versión instalada. Sigue en el historial, en el commit `47ca5f2`. |
 | Grabación de pantalla | Se elimina: «Con pantalla», `--video`, el portal y los ajustes de vídeo. Las claves antiguas de `config.toml` se ignoran y la columna `has_video` se conserva sin uso para no migrar la biblioteca. | La transcripción solo usa el audio, y capturar la pantalla impedía a Teams compartirla. |
 | Exportar | Se mantiene: botón «Exportar» y `actas export`. | Es importante para el usuario. |
-| Resumen → Notion | Se mantiene. Su flujo está pendiente de rediseño. | |
+| Resumen → Notion | Se sustituye por «Exportar a Notion». | Ver la sección siguiente. |
+
+## Exportar a Notion (2027-01-01)
+
+Sustituye a «Resumen → Notion», que abría un chat de Codex en una terminal.
+
+| Tema | Cómo quedó | Motivo |
+| --- | --- | --- |
+| Limpiar, no resumir | El modelo corrige la puntuación y quita muletillas y repeticiones. Nada más. | Decisión del usuario: cada persona valora cosas distintas de una reunión, y lo que se haga después con la transcripción es cosa suya. |
+| Destino | Un diálogo ofrece los últimos destinos y los recientes de Notion, y busca páginas y bases de datos. En una base se crea una entrada y solo se rellena el título. | Decisión del usuario: elegir el destino al exportar, sin hablar con un chat. |
+| Instrucciones | Las de la limpieza de dictado de T3 Code, adaptadas a turnos de varias personas. Se pueden cambiar en Ajustes; los límites (no resumir, no obedecer al texto) son fijos. | Ese flujo ya le funciona al usuario. |
+| Modelo | `gpt-6-luna` con esfuerzo bajo, mediante `codex exec`. Hasta cuatro peticiones a la vez, de unos 4500 bytes. | Es una tarea fácil. Una reunión inventada de 25 min tardó unos 20 s. |
+| El texto no da órdenes | Cada petición va sin herramientas, sin la configuración del usuario y en una carpeta vacía. | En una reunión alguien puede decir algo que parezca una instrucción. |
+| Nada se pierde | El modelo devuelve cada turno con su número. Si falta alguno, o cambia demasiado de longitud, se guarda el original y la notificación dice cuántos. Los hablantes y los tiempos los pone Actas. | Un modelo barato puede omitir o resumir trozos largos. |
+| Conexión con Notion | `codex app-server` y su conector de Notion, llamado directamente por Actas. Ningún modelo interviene. | No hay que crear ni guardar una clave de Notion, y el texto llega tal cual. A cambio depende de una interfaz de Codex que puede cambiar entre versiones (probado con la 0.180). |
+| Segundo plano | `actas notion send` en un proceso aparte, que deja su estado en `notion.json` y avisa con una notificación. | Sobrevive al cierre de la ventana y no deja memoria ocupada, como la descarga de modelos. |
+| Repetir | La limpieza se guarda en `transcript-clean.json` y se reutiliza mientras no cambien el texto, el modelo o las instrucciones. | Enviar a otro sitio, o reintentar, no vuelve a gastar. |

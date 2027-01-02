@@ -37,8 +37,11 @@ Después, en Noctalia: Ajustes → Barra → añadir el widget «Actas». En Hyp
   reuniones (umbral en Ajustes).
 - **Exportar**: guarda la transcripción en Markdown, TXT, SRT y JSON junto a la grabación. También
   `actas export ID [md|txt|srt|json]`.
-- **Resumen → Notion**: abre una sesión interactiva de Codex en una terminal con la transcripción cargada. El
-  destino en Notion se decide en esa conversación. **Es lo único que envía la transcripción fuera del equipo.**
+- **Exportar a Notion**: eliges una página o una base de datos y Actas hace el resto en segundo plano, aunque
+  cierres la ventana. Codex limpia la transcripción con un modelo barato: corrige la puntuación y quita muletillas
+  y repeticiones, **sin resumir**. Necesita Codex con la sesión iniciada y Notion conectado en sus apps. El modelo y
+  las instrucciones se cambian en Ajustes. También `actas notion find [TEXTO]` y `actas notion send ID ENLACE`.
+  **Es lo único que envía la transcripción fuera del equipo** (a OpenAI y a Notion); el audio nunca sale.
 
 `actas help` muestra todas las órdenes.
 
@@ -48,7 +51,7 @@ Después, en Noctalia: Ajustes → Barra → añadir el widget «Actas». En Hyp
 | --- | --- |
 | `~/.config/actas/config.toml` | Configuración (la escribe la ventana de Ajustes). |
 | `~/.local/share/actas/actas.db` | Biblioteca: reuniones, transcripciones y voces. |
-| `~/.local/share/actas/recordings/<id>/` | `recording.mkv` (dos pistas Opus), `mic.wav`, `system.wav`, `transcript.md` y, si exportas, `exports/`. |
+| `~/.local/share/actas/recordings/<id>/` | `recording.mkv` (dos pistas Opus), `mic.wav`, `system.wav`, `transcript.md` y, si exportas, `exports/`, o `transcript-clean.json` y `notion.json`. |
 | `~/.local/share/actas/models/` | Modelos ONNX. |
 
 ## Licencia

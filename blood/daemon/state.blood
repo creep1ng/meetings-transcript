@@ -463,6 +463,7 @@ pub fn Daemon.on_line(mut d: Daemon, client: u64, line: str) -> bool needs { Mac
             .DismissSuggestion => { d.dismiss(); true }
             .Transcribe { meeting_id } => { d.enqueue(meeting_id)?; true }
             .ReloadConfig => { d.reload()?; true }
+            .Notify { title, body } => { d.notify(title, body, [], .None, false); true }
             .Quit => { d.shutdown(); true }
             .Levels(on) => {
                 d.meters.retain({ id => id != client })
