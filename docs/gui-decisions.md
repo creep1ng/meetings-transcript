@@ -22,7 +22,7 @@ resumen enviado a Notion (ver más abajo), que es una acción manual.
 | Voces guardadas | Biblioteca local de voces: embedding por hablante (TitaNet o similar vía `sherpa-onnx`), similitud coseno contra la biblioteca, umbral configurable (por defecto 0.75). Por debajo del umbral → «desconocida» con opción «guardar voz». | Reconocer a la misma persona entre reuniones. Las voces son datos biométricos: solo locales, con opción de borrar. |
 | Transcripción en vivo | **No en v1.** Se transcribe al terminar la grabación (cola en segundo plano). | Parakeet TDT trabaja sobre la grabación completa; un borrador en vivo exigiría otro modelo de streaming. |
 | Resumen | Acción manual «Resumen → Notion» que abre una sesión **interactiva** de Codex en una terminal, con la transcripción ya cargada. La base de Notion, los campos y el formato se deciden en ese chat con Codex; la app no guarda ninguna configuración de Notion. | **Rompe el «todo local»:** la transcripción se envía a OpenAI y a Notion. Por eso nunca es automático y pide confirmación. |
-| Desarrollo | Lo implementa Claude entero, en `desktop/` (workspace de Cargo) dentro de este repo. | Decisión del usuario, 2026-10-30. |
+| Desarrollo | Lo implementa Claude entero, dentro de este repo. | Decisión del usuario, 2026-10-30. |
 
 ## Entorno de destino
 
@@ -49,14 +49,12 @@ GStreamer 1.28, onnxruntime-cuda 1.29.
 
 ## Versión en Blood (2027-01-01)
 
-La aplicación de escritorio tiene una implementación en [Blood 0.0.29](../blood) que se puede
-instalar en lugar de la de Rust. La [comparación](blood-benchmark.md) incluye la CLI, el servicio,
+La aplicación de escritorio se reescribió en [Blood 0.0.29](../blood). La [comparación](blood-benchmark.md) incluye la CLI, el servicio,
 el motor de transcripción y las dos ventanas.
 
 | Tema | Cómo quedó | Motivo |
 | --- | --- | --- |
-| Alcance | La herramienta de Python que usa WhisperX, S3 y AWS conserva su implementación. | El escritorio procesa audio localmente con ONNX Runtime. |
-| Datos | Se comparten los ficheros, los sockets, el esquema SQLite y la salida de `actas status --json`. | El complemento de Noctalia funciona con ambas versiones. |
+| Datos | Se comparten los ficheros, los sockets, el esquema SQLite y la salida de `actas status --json`. | El complemento de Noctalia y la biblioteca siguieron funcionando sin conversión. |
 | Arranque | `actas` atiende la CLI y delega las ventanas en `.actas-ui/actas`. | El widget consulta el estado con frecuencia. Puede hacerlo sin cargar las bibliotecas de presentación. |
 | Interfaz solo con ventanas (2027-01-01) | El proceso de interfaz termina al cerrar la última ventana y el servicio ya no lo arranca con `--background`. El lanzador lo deja en una sesión propia y vuelve sin esperarlo. Sustituye en Blood a «Arranque de la interfaz». | El motivo era el arranque de gpui (de 1 a más de 3 s); el de Blood tarda unos 2 ms. Oculto retenía unos 12 MiB después de usarlo. Noctalia corta a los 5 s las órdenes del widget, así que el panel no puede ser hijo suyo. |
 | Captura en un proceso aparte (2027-01-01) | Cada tubería de GStreamer vive en un hijo `actasd --capture`, que termina con ella. Ignora `SIGTERM` y acaba cuando el servicio cierra su socket. Si no responde en 5 s, se da por perdido. | GStreamer no descarga sus complementos: grabar dejaba unos 8 MiB en el servicio. Además, si muere el servicio, el hijo cierra bien los ficheros, y si muere la captura, el servicio sigue. |
@@ -66,4 +64,18 @@ el motor de transcripción y las dos ventanas.
 | Opacidad | En modo cristal, ventana 0,97 y panel 0,82. En modo sólido, ambas 1. | La ventana de Rust pinta dos veces un fondo de 0,82. Se iguala la opacidad efectiva medida sobre negro y blanco. |
 | Medidor de audio | El panel recibe los niveles cada 33 ms (`{"cmd":"levels"}`) y suaviza la barra en cada fotograma. El flujo solo existe mientras el panel está abierto. | El estado se envía cada 250 ms y la barra se movía a 4 fps, también en la versión de Rust. |
 | Bandeja | El servicio solo responde en `/StatusNotifierItem` y `/MenuBar`. | Noctalia también consulta la ruta de Ayatana. Como el servicio contestaba en cualquier ruta, aparecían dos iconos. |
-| Instalación (2027-01-01) | Blood pasa a ser la versión instalada. El código de Rust se conserva en `desktop/` junto con los ficheros de instalación que ambas comparten. | El flujo diario funciona y se puede volver con `desktop/install.sh`. |
+| Instalación (2027-01-01) | Blood pasa a ser la versión instalada. | El flujo diario funciona. |
+
+## Solo el núcleo (2027-01-01)
+
+El repositorio se limita al servicio que detecta y graba las reuniones, la transcripción y la interfaz gráfica.
+Lo que sigue sustituye a las decisiones anteriores.
+
+| Tema | Cómo quedó | Motivo |
+| --- | --- | --- |
+| Herramienta de Python | Se elimina: transcripción con Whisper desde S3 o ficheros locales, puntos de control para instancias Spot de AWS y sus pruebas. | No forma parte de Actas y ninguna pieza de Actas la usaba. |
+| Interfaz de terminal y WebDAV | Nunca llegaron a `main`. Se conservan en la rama `archive/study-webdav`. | Ampliaban la herramienta de Python. |
+| Versión en Rust | Se elimina, junto con los guiones que la comparaban con Blood. Los ficheros de instalación y el widget pasan a `blood/`. | Duplicaba la versión instalada. Sigue en el historial, en el commit `47ca5f2`. |
+| Grabación de pantalla | Se elimina: «Con pantalla», `--video`, el portal y los ajustes de vídeo. Las claves antiguas de `config.toml` se ignoran y la columna `has_video` se conserva sin uso para no migrar la biblioteca. | La transcripción solo usa el audio, y capturar la pantalla impedía a Teams compartirla. |
+| Exportar | Se mantiene: botón «Exportar» y `actas export`. | Es importante para el usuario. |
+| Resumen → Notion | Se mantiene. Su flujo está pendiente de rediseño. | |

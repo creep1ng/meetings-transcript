@@ -1,10 +1,7 @@
-# Actas en Blood
+# Compilar Actas
 
-Esta versión de [Actas](../desktop) usa [Blood](https://github.com/anomalyco/blood) 0.0.29.
-Comparte con Rust la configuración, la biblioteca SQLite, los modelos, los sockets, el complemento
-de Noctalia y la plantilla de colores. Se puede cambiar de versión sin convertir los datos.
-Consulta la [comparación de rendimiento](../docs/blood-benchmark.md) y las
-[decisiones de interfaz](../docs/gui-decisions.md).
+Actas está escrito en [Blood](https://github.com/anomalyco/blood) 0.0.29. Para usarlo, consulta el
+[README principal](../README.md). Las [decisiones de interfaz](../docs/gui-decisions.md) explican el diseño.
 
 ## Compilar sin instalar
 
@@ -12,8 +9,8 @@ Se necesitan GNU Make, Blood 0.0.29, Clang con C23 y las cabeceras y bibliotecas
 GStreamer (incluido `gstfft`), ONNX Runtime, Cairo, Pixman, Wayland, HarfBuzz, FreeType, Fontconfig,
 xkbcommon y XCB. Para la ruta gráfica alternativa hace falta
 [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29 con `include/webgpu/`
-y `lib/libwgpu_native.so` en `$WGPU`. La grabación usa PipeWire con PulseAudio, y el vídeo
-requiere el portal de escritorio. La descarga de modelos usa curl.
+y `lib/libwgpu_native.so` en `$WGPU`. La grabación usa PipeWire con PulseAudio.
+La descarga de modelos usa curl.
 
 Desde este directorio, con los paquetes de `package.lock` disponibles en la caché local, ejecuta
 
@@ -47,14 +44,13 @@ una transcripción, la tarea vuelve a la cola al arrancar.
 Cada captura usa también un proceso propio, `actasd --capture`, que termina al parar la grabación.
 
 La aplicación y el servicio se conectan por defecto a la biblioteca y a los sockets del usuario.
-Para probarlos con datos sintéticos y directorios aislados,
-sigue el [procedimiento de medición](../docs/blood-benchmark.md#repetir-las-medidas).
+Para probarlos con datos sintéticos, apunta `XDG_RUNTIME_DIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME` y
+`XDG_STATE_HOME` a un directorio aparte.
 
-## Instalación opcional
+## Instalación
 
-`./install.sh` sustituye la aplicación de Rust en `~/.local/bin`, instala la interfaz privada,
-configura Noctalia y reinicia el servicio de usuario. Para volver a Rust ejecuta
-`../desktop/install.sh`. Cierra antes cualquier grabación en curso.
+`./install.sh` instala los programas en `~/.local/bin`, configura Noctalia y reinicia el servicio de
+usuario. Cierra antes cualquier grabación en curso.
 
 ## Transparencia y colores
 
@@ -70,7 +66,7 @@ configura Noctalia y reinicia el servicio de usuario. Para volver a Rust ejecuta
   para conservar el aspecto de los colores sRGB. Si la pantalla no admite transparencia, la ventana
   se abre opaca.
 
-## Diferencias de interfaz con Rust
+## Limitaciones de la interfaz
 
 - `ui` carece de barras de desplazamiento, globos de ayuda y entrada por IME en Wayland.
   La barra de estado explica los botones.

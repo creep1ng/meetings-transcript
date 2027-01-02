@@ -8,7 +8,7 @@ Uso:
   actas                      Abre la ventana principal
   actas popover              Abre/cierra el panel de grabación
   actas status [--json]      Estado del demonio
-  actas start [--video] [--title T]
+  actas start [--title T]
   actas stop | toggle | pause
   actas mark [ETIQUETA]
   actas transcribe ID        Vuelve a transcribir una reunión
@@ -163,7 +163,7 @@ priv fn run_cli(args: [str]) needs { Shell } fails { actas.Err } {
         "start" => {
             let title: Option<str> = .None
             if rest.find_index({ a => a == "--title" }) is .Some(i) && i + 1 < rest.len { title = .Some(rest[i + 1].clone()) }
-            .Start { title, video: has(args, "--video") }
+            .Start(title)
         }
         "stop" => .Stop
         "toggle" => .Toggle

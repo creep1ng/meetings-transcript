@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# Builds the Blood version of Actas and installs it for the current user, in the place of the
-# Rust one: same binaries, service, library, settings, Noctalia plugin and theme template.
-# To go back to Rust, run ../desktop/install.sh.
+# Builds Actas and installs it for the current user: binaries, service, desktop entry, Hyprland rules,
+# Noctalia plugin and theme template.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 BIN="$HOME/.local/bin"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}"
-PACKAGING="$PWD/../desktop/packaging"
+PACKAGING="$PWD/packaging"
 export WGPU="${WGPU:-$HOME/.local/wgpu-native}"
 
 # workspace.blood pins this version. Use it even if another one is the default or none is in PATH.
@@ -36,7 +35,7 @@ install -Dm644 "$PACKAGING/actas.desktop" "$DATA/applications/actas.desktop"
 
 # An existing link stays: it may point at another checkout on purpose.
 PLUGIN="$DATA/noctalia/plugins/actas"
-[[ -e "$PLUGIN" ]] || { mkdir -p "${PLUGIN%/*}"; ln -sfn "$(realpath ../desktop/noctalia-plugin)" "$PLUGIN"; }
+[[ -e "$PLUGIN" ]] || { mkdir -p "${PLUGIN%/*}"; ln -sfn "$PWD/noctalia-plugin" "$PLUGIN"; }
 
 install -Dm644 "$PACKAGING/noctalia-actas-theme.json" "$CONF/noctalia/templates/actas-theme.json"
 if [[ -f "$CONF/noctalia/config.toml" ]] && ! grep -q "theme.templates.user.actas" "$CONF/noctalia/config.toml"; then
@@ -61,4 +60,4 @@ if command -v noctalia >/dev/null 2>&1; then
   noctalia msg templates-apply >/dev/null 2>&1 || true
 fi
 
-echo "Actas (Blood) instalado. Estado: systemctl --user status actasd"
+echo "Actas instalado. Estado: systemctl --user status actasd"

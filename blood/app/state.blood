@@ -66,7 +66,6 @@ pub enum Msg {
     TogglePlay
     PlayFrom { ms: i64, segment: Option<u64> }
     Export
-    Video
     Folder
     // Dialogs.
     Open(Dialog)
@@ -119,7 +118,6 @@ pub struct App {
     pub dates: Vec<str> = []
     pub selected: str = ""
     pub detail: Option<actas.Transcript> = .None
-    pub has_video: bool = false
     /// When the selected meeting began.
     pub started: str = ""
     pub page: Page = .Library
@@ -159,9 +157,8 @@ priv fn Link.dial(mut l: Link) -> bool needs { actas.Socket, std.sys.Env } {
 /// The lines that arrived; closes itself when the daemon is gone.
 priv fn Link.lines(mut l: Link) -> Vec<str> needs { actas.Socket } {
     let chunk: [u8; 16384] = [0; 16384]
-    let passed: i32 = -1
     let out: Vec<str> = []
-    let n = actas.Socket.recv(l.fd, mut chunk, mut passed, 0)
+    let n = actas.Socket.recv(l.fd, mut chunk, 0)
     if n < 0 { l.close(); return out }
     l.reader.push(chunk[..n.to_u64()])
     while l.reader.next() is .Some(line) { out.push(line) }
@@ -254,7 +251,6 @@ priv fn App.reload_meetings(mut a: App) needs { Desk } {
 
 priv fn App.reload_detail(mut a: App) needs { Desk } {
     a.detail = try { actas.load_transcript(a.library()?, a.selected)? } catch { actas.Err { .. } => .None }
-    a.has_video = if a.detail is .Some(d) { actas.exists(d.meeting.video_path()) } else { false }
     a.started = if a.detail is .Some(d) { actas.local_time(d.meeting.started_at, "%d/%m/%Y %H:%M") } else { "" }
 }
 
@@ -400,8 +396,7 @@ pub fn App.read_visitor(a: App) -> str needs { actas.Socket } {
     if fd < 0 { return "" }
     defer actas.Socket.close(fd)
     let chunk: [u8; 1024] = [0; 1024]
-    let passed: i32 = -1
-    let n = actas.Socket.recv(fd, mut chunk, mut passed, 500)
+    let n = actas.Socket.recv(fd, mut chunk, 500)
     if n <= 0 { return "" }
     std.text.from_utf8_lossy(chunk[..n.to_u64()]).trim().clone()
 }
@@ -538,12 +533,11 @@ pub fn App.on(mut a: App, move m: Msg, mut c: ui.Cmds<Msg>) needs { Desk } {
             a.report(r, mut c)
         }
         .Export => { let r = try a.export_all(mut c); a.report(r, mut c) }
-        .Video => if a.detail is .Some(d) { let r = try open_video(d.meeting.video_path(), a.position); a.report(r, mut c) }
         .Folder => if a.detail is .Some(d) { let r = try open_folder(d.meeting.dir); a.report(r, mut c) }
         .Open(d) => a.open_dialog(move d, mut c)
         .Edit(s) => a.edit = s
         .Accept => { let r = try a.accept(mut c); a.report(r, mut c) }
-        .Set(s) => if a.settings.set(move s) { a.say("La próxima grabación preguntará qué capturar.", mut c) }
+        .Set(s) => a.settings.set(move s)
         .Save => {
             let r = try a.settings.save()
             if r is .Ok(_) {

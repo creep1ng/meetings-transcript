@@ -104,14 +104,6 @@ pub fn draw_settings(a: App, mut v: ui.View<Msg>) {
                 item(mut v, "No sugerir con estas apps", "", p, { mut v => removable(mut v, s.cfg.detection.muted_apps, "Ninguna.", .Muted, p) })
 
                 section(mut v, "Captura", p)
-                item(mut v, "Codificador de vídeo", "Automático prueba NVENC, después VA-API y por último software. Cámbialo si un reproductor no abre las grabaciones.", p, { mut v => choice(mut v, s, .Encoder, 320.0, p) })
-                item(mut v, "Fotogramas por segundo", "", p, { mut v => choice(mut v, s, .Fps, 160.0, p) })
-                item(mut v, "Recordar la ventana elegida", "El portal no vuelve a preguntar qué capturar.", p, { mut v =>
-                    v.row("both", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                        flip(mut v, a, "Recordar la ventana elegida", .RememberSource)
-                        button(mut v, "forget", "Elegir otra ventana", .Plain, p, .Set(.Forget))
-                    }
-                })
                 item(mut v, "Micrófono", "Nombre de la fuente de PulseAudio/PipeWire; vacío = la predeterminada. Pista «Yo».", p, { mut v => entry(mut v, a, .Mic, "Predeterminado") })
                 item(mut v, "Audio del sistema", "Vacío = monitor de la salida predeterminada. Pista «los demás».", p, { mut v => entry(mut v, a, .Monitor, "Predeterminado") })
 

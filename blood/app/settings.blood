@@ -3,9 +3,9 @@
 namespace app
 
 @derive(Copy, Eq)
-pub enum Choice { OnDetect, Encoder, Fps, Device, Threshold }
+pub enum Choice { OnDetect, Device, Threshold }
 @derive(Copy, Eq)
-pub enum Flag { PipewireMic, WindowTitle, RememberSource }
+pub enum Flag { PipewireMic, WindowTitle }
 /// Position in `Settings.texts`.
 @derive(Copy, Eq)
 pub enum Text { Apps, Mic, Monitor, Terminal, Codex, Prompt, Recordings }
@@ -19,11 +19,8 @@ pub enum Setting {
     Choose { choice: Choice, index: u64 }
     Write { text: Text, value: str }
     Drop { names: Names, index: u64 }
-    /// Ask again what to capture.
-    Forget
 }
 
-const FPS: [u32; 4] = [10, 15, 24, 30]
 const THRESHOLDS: [f32; 6] = [0.65, 0.70, 0.75, 0.80, 0.85, 0.90]
 const ON_DETECT: [actas.OnDetect; 3] = [.Suggest, .Record, .Ignore]
 const DEVICES: [actas.Device; 2] = [.Cuda, .Cpu]
@@ -67,36 +64,30 @@ priv fn Settings.check_models(mut s: Settings) needs { std.sys.Fs } {
 pub fn Settings.text(s: Settings, t: Text) -> view str { s.texts[t.at()] }
 
 pub fn Settings.flag(s: Settings, f: Flag) -> bool {
-    match f { .PipewireMic => s.cfg.detection.pipewire_mic, .WindowTitle => s.cfg.detection.window_title, .RememberSource => s.cfg.capture.remember_source }
+    match f { .PipewireMic => s.cfg.detection.pipewire_mic, .WindowTitle => s.cfg.detection.window_title }
 }
 
 /// The options of a drop-down list and which one is chosen.
 pub fn Settings.options(s: Settings, c: Choice) -> (Vec<str>, u64) {
     match c {
         .OnDetect => (["Sugerir grabación", "Grabar siempre", "No hacer nada"], ON_DETECT.find_index({ x => x == s.cfg.detection.on_detect }) ?? 0)
-        .Encoder => ([e.label() for e in actas.ENCODERS], actas.ENCODERS.find_index({ x => x == s.cfg.capture.encoder }) ?? 0)
-        .Fps => (["$f fps" for f in FPS], FPS.find_index({ x => x == s.cfg.capture.fps }) ?? 1)
         .Device => (["GPU (CUDA)", "CPU"], DEVICES.find_index({ x => x == s.cfg.transcription.device }) ?? 0)
         .Threshold => ([std.text.fmt_f32_fixed(t, 2) for t in THRESHOLDS], THRESHOLDS.find_index({ x => std.f32.abs(x - s.cfg.voices.threshold) < 0.001 }) ?? 2)
     }
 }
 
-/// Applies a change; true when it was `Forget`, which leaves nothing to save.
-pub fn Settings.set(mut s: Settings, move x: Setting) -> bool needs { std.sys.Env, std.sys.Fs } {
+/// Applies a change.
+pub fn Settings.set(mut s: Settings, move x: Setting) {
     match move x {
-        .Menu(c) => { s.menu = if s.menu == .Some(c) { .None } else { .Some(c) }; return false }
-        .Forget => { let _ = try std.sys.Fs.remove("${actas.state_dir()}/screencast-restore-token"); return true }
+        .Menu(c) => { s.menu = if s.menu == .Some(c) { .None } else { .Some(c) }; return }
         .Flip(f) => match f {
             .PipewireMic => s.cfg.detection.pipewire_mic = !s.cfg.detection.pipewire_mic
             .WindowTitle => s.cfg.detection.window_title = !s.cfg.detection.window_title
-            .RememberSource => s.cfg.capture.remember_source = !s.cfg.capture.remember_source
         }
         .Choose { choice, index } => {
             s.menu = .None
             match choice {
                 .OnDetect => s.cfg.detection.on_detect = ON_DETECT[index]
-                .Encoder => s.cfg.capture.encoder = actas.ENCODERS[index]
-                .Fps => s.cfg.capture.fps = FPS[index]
                 .Device => s.cfg.transcription.device = DEVICES[index]
                 .Threshold => s.cfg.voices.threshold = THRESHOLDS[index]
             }
@@ -107,7 +98,6 @@ pub fn Settings.set(mut s: Settings, move x: Setting) -> bool needs { std.sys.En
         }
     }
     s.dirty = true
-    false
 }
 
 /// A command on one line; the arguments with spaces go in quotes.

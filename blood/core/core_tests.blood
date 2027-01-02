@@ -1,10 +1,10 @@
-/// Library, configuration and export behaviour, ported from the Rust tests.
+/// Library, configuration and export behaviour.
 namespace actas
 
 test "a partial config file keeps the defaults" {
-    let c = parse_config("[capture]\nencoder = \"x264\"\n")?
-    assert c.capture.encoder == .X264
-    assert c.capture.fps == 15
+    // `encoder` and `fps` are from when Actas recorded the screen.
+    let c = parse_config("[capture]\nencoder = \"x264\"\nfps = 15\nmic_device = \"usb\"\n")?
+    assert c.capture.mic_device == "usb" && c.capture.monitor_device == ""
     assert c.detection.pipewire_mic
 }
 
@@ -15,10 +15,10 @@ test "the config round-trips through a file" {
         let path = "${t.path()}/c.toml"
         let c = resolve_config(Config {})
         c.voices.threshold = 0.8
-        c.capture.encoder = .NvencAv1
+        c.transcription.device = .Cpu
         save_config(c, path)?
         assert load_config_from(path)? == c
-        assert read_file(path)?.contains("encoder = \"nvenc-av1\"")
+        assert read_file(path)?.contains("device = \"cpu\"")
     }
 }
 
@@ -34,7 +34,7 @@ test "the default patterns recognise and name meetings" {
 }
 
 priv fn sample(id: str, started_at: i64) -> Meeting {
-    Meeting { id: id.clone(), title: "Reunión $id", platform: .Some("Meet"), app: .Some("brave"), started_at, dir: "/tmp/$id", has_video: true }
+    Meeting { id: id.clone(), title: "Reunión $id", platform: .Some("Meet"), app: .Some("brave"), started_at, dir: "/tmp/$id" }
 }
 
 priv fn sample_transcript() -> NewTranscript {

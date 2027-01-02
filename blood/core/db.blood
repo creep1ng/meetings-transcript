@@ -1,6 +1,6 @@
 /// SQLite library shared by the daemon (writer of recordings and transcripts) and the GUI (reads,
 /// renames, voice management). WAL mode lets both open it. It binds the system's libsqlite3, so the
-/// file format, the locking and the FTS5 index are the ones the Rust version uses.
+/// file format, the locking and the FTS5 index are the standard ones.
 namespace actas
 
 const SCHEMA: str = """
@@ -12,7 +12,7 @@ const SCHEMA: str = """
         started_at  INTEGER NOT NULL,          -- unix ms
         duration_ms INTEGER NOT NULL DEFAULT 0,
         dir         TEXT NOT NULL,
-        has_video   INTEGER NOT NULL DEFAULT 1,
+        has_video   INTEGER NOT NULL DEFAULT 1, -- unused, kept for the existing libraries
         status      TEXT NOT NULL,             -- recording | queued | transcribing | done | failed
         progress    REAL NOT NULL DEFAULT 0,
         stage       TEXT,
@@ -116,7 +116,6 @@ pub struct Meeting {
     pub started_at: i64
     pub duration_ms: i64 = 0
     pub dir: str
-    pub has_video: bool = false
     pub status: Status = .Recording
     pub progress: f32 = 0.0
     pub stage: Option<str> = .None
@@ -124,7 +123,6 @@ pub struct Meeting {
     pub model: Option<str> = .None
 }
 
-pub fn Meeting.video_path(m: Meeting) -> str { "${m.dir}/recording.mkv" }
 pub fn Meeting.mic_wav(m: Meeting) -> str { "${m.dir}/mic.wav" }
 pub fn Meeting.system_wav(m: Meeting) -> str { "${m.dir}/system.wav" }
 
@@ -269,24 +267,23 @@ priv fn rollback(db: Db) needs { Sqlite, std.sys.Stdio } {
 
 pub fn Db.create_meeting(db: Db, m: Meeting) needs { Sqlite } fails { Err } {
     db.run(
-        "INSERT INTO meetings (id, title, platform, app, started_at, duration_ms, dir, has_video, status, progress) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
+        "INSERT INTO meetings (id, title, platform, app, started_at, duration_ms, dir, has_video, status, progress) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, 0)",
         [
             .Text(m.id.clone()), .Text(m.title.clone()), opt_text(m.platform), opt_text(m.app), .Int(m.started_at),
-            .Int(m.duration_ms), .Text(m.dir.clone()), .Int(if m.has_video { 1 } else { 0 }), .Text(m.status.as_str()),
+            .Int(m.duration_ms), .Text(m.dir.clone()), .Text(m.status.as_str()),
         ],
     )?
 }
 
 priv fn select_meetings(db: Db, tail: str, args: Vec<Val>) -> Vec<Meeting> needs { Sqlite } fails { Err } {
-    let st = prepare(db, "SELECT id, title, platform, app, started_at, duration_ms, dir, has_video, status, progress, stage, error, model FROM meetings $tail", args)?
+    let st = prepare(db, "SELECT id, title, platform, app, started_at, duration_ms, dir, status, progress, stage, error, model FROM meetings $tail", args)?
     defer st.done()
     let out: Vec<Meeting> = []
     while st.next()? {
         out.push(Meeting {
             id: st.text(0), title: st.text(1), platform: st.maybe_text(2), app: st.maybe_text(3)
-            started_at: st.int(4), duration_ms: st.int(5), dir: st.text(6), has_video: st.int(7) != 0
-            status: parse_status(st.text(8)), progress: st.real(9).to_f32()
-            stage: st.maybe_text(10), error: st.maybe_text(11), model: st.maybe_text(12)
+            started_at: st.int(4), duration_ms: st.int(5), dir: st.text(6), status: parse_status(st.text(7))
+            progress: st.real(8).to_f32(), stage: st.maybe_text(9), error: st.maybe_text(10), model: st.maybe_text(11)
         })
     }
     out

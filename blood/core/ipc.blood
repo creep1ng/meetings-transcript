@@ -7,14 +7,14 @@ namespace actas
 pub enum Request {
     Status
     /// Start recording. Without a title it uses the detected window title.
-    Start { pub title: Option<str>, pub video: bool }
+    Start { pub title: Option<str> }
     Stop
-    /// Start (audio only) if idle, stop otherwise.
+    /// Start if idle, stop otherwise.
     Toggle
     TogglePause
     Mark { pub label: Option<str> }
     /// Answer to the "Llamada detectada" suggestion.
-    AcceptSuggestion { pub video: bool }
+    AcceptSuggestion
     DismissSuggestion
     /// Queue (or re-queue) a meeting for transcription.
     Transcribe { pub meeting_id: str }
@@ -66,10 +66,6 @@ pub struct RecordingStatus {
     pub platform: Option<str>
     pub elapsed_ms: i64
     pub paused: bool
-    pub video: bool
-    /// What the portal is capturing, e.g. "Ventana compartida".
-    pub source: Option<str>
-    pub encoder: Option<str>
     /// Peak levels, 0..1.
     pub mic_level: f32
     pub system_level: f32
@@ -141,8 +137,8 @@ pub fn call(req: Request) -> Response needs { std.sys.Env, std.sys.Fs, std.sys.U
     r
 }
 
-test "the wire format matches the Rust daemon" {
-    assert std.json.encode(Request.Start { title: .None, video: true }) == r#"{"cmd":"start","title":null,"video":true}"#
+test "the wire format" {
+    assert std.json.encode(Request.Start(.None)) == r#"{"cmd":"start","title":null}"#
     assert std.json.encode(Request.TogglePause) == r#"{"cmd":"toggle_pause"}"#
     assert std.json.decode<Request>(r#"{"cmd":"mark","label":"tarea"}"#)? == Request.Mark(.Some("tarea"))
     assert std.json.encode(Event.LibraryChanged("x")) == r#"{"event":"library_changed","meeting_id":"x"}"#

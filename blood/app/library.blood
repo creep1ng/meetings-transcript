@@ -39,8 +39,7 @@ priv fn draw_record(a: App, mut v: ui.View<Msg>) {
             button(mut v, "stop", "■ Detener", .Danger, p, .Ask(.Stop))
         }
     }
-    button(mut v, "rec", "● Grabar", .Danger, p, .Ask(.Start { title: .None, video: false }), !a.offline)
-    button(mut v, "rec-video", "Con pantalla", .Ghost, p, .Ask(.Start { title: .None, video: true }), !a.offline)
+    button(mut v, "rec", "● Grabar", .Danger, p, .Ask(.Start(.None)), !a.offline)
 }
 
 priv fn draw_bar(a: App, mut v: ui.View<Msg>) {
@@ -70,12 +69,12 @@ priv fn hint(mut v: ui.View<Msg>) -> str {
     if id.is_none() { return "" }
     let (bar, head) = (ui.key("root").child("page").child("bar"), ui.key("root").child("page").child("body").child("detail").child("head"))
     for (key, tip) in [
-        ("rec", "Grabar el audio de la reunión"), ("rec-video", "Grabar también la pantalla (abre el selector del portal)"),
+        ("rec", "Grabar el audio de la reunión"),
         ("settings", "Ajustes"), ("close", "Cerrar la ventana; el servicio sigue en marcha"),
     ] { if id == bar.child(key) || id == bar.child(key).child("hit") { return tip.clone() } }
     for (key, tip) in [
         ("title", "Renombrar la reunión"), ("codex", "Abre Codex con la transcripción (sale del equipo; siempre pide confirmación)"),
-        ("export", "Guarda Markdown, TXT, SRT y JSON junto a la grabación"), ("video", "Abrir la grabación en el reproductor"),
+        ("export", "Guarda Markdown, TXT, SRT y JSON junto a la grabación"),
         ("folder", "Abrir la carpeta"), ("again", "Volver a transcribir (p. ej. tras guardar voces)"), ("delete", "Borrar"),
     ] { if id == head.child(key) || id == head.child(key).child("hit") { return tip.clone() } }
     ""
@@ -302,7 +301,6 @@ priv fn draw_detail(a: App, mut v: ui.View<Msg>) {
             v.cursor(.Pointer)
             button(mut v, "codex", "✦ Resumen → Notion", .Plain, p, .Open(.Codex), done)
             button(mut v, "export", "↓ Exportar", .Plain, p, .Export, done)
-            button(mut v, "video", "Vídeo", .Ghost, p, .Video, a.has_video && !busy)
             icon_button(mut v, "folder", .Folder, "Abrir carpeta", p, .Folder)
             icon_button(mut v, "again", .Again, "Volver a transcribir", p, .Ask(.Transcribe(m.id.clone())), !busy)
             icon_button(mut v, "delete", .Trash, "Borrar", p, .Open(.DeleteMeeting { id: m.id.clone(), title: m.title.clone() }), !busy)
@@ -312,7 +310,6 @@ priv fn draw_detail(a: App, mut v: ui.View<Msg>) {
             if m.platform is .Some(x) { pill(mut v, "platform", x, p.muted, p) }
             if m.model is .Some(x) { pill(mut v, "model", x, p.muted, p) }
             pill(mut v, "people", "${d.speakers.len()} hablantes", p.muted, p)
-            if m.has_video { pill(mut v, "video", "con vídeo", p.muted, p) }
         }
         draw_banner(a, m, w, mut v)
         draw_timeline(a, d, w, mut v)

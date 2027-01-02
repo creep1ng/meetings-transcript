@@ -1,4 +1,4 @@
-/// What the windows compute before drawing. The Rust version had no tests for its interface.
+/// What the windows compute before drawing.
 namespace app
 
 test "theme colours are read in both notations" {

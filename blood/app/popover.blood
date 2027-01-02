@@ -2,7 +2,7 @@
 namespace app
 
 const PANEL_W: f32 = 380.0
-const PANEL_H: f32 = 330.0
+const PANEL_H: f32 = 308.0
 const INNER_W: f32 = PANEL_W - 34.0
 
 pub fn human_bytes(b: u64) -> str {
@@ -29,10 +29,6 @@ priv fn draw_recording(mut v: ui.View<Msg>, a: App, r: actas.RecordingStatus, p:
     }
     clipped(mut v, "title", if r.platform is .Some(x) { "${r.title} · $x" } else { r.title.clone() }, INNER_W, p.muted, 14.0, ui.FACE_REGULAR)
     v.col("facts", ui.Box { gap: 6.0 }) { mut v =>
-        row(mut v, "screen", "Pantalla", p, { mut v =>
-            let s = if r.source is .Some(s) && r.encoder is .Some(e) { "$s · $e" } else { "Solo audio" }
-            clipped(mut v, "value", s, INNER_W - 88.0, p.fg, 13.0, ui.FACE_REGULAR)
-        })
         row(mut v, "mic", "Micrófono", p, { mut v => meter(mut v, "value", a.mic.at, INNER_W - 88.0, p.ok, p) })
         row(mut v, "system", "Sistema", p, { mut v => meter(mut v, "value", a.system.at, INNER_W - 88.0, p.ok, p) })
         row(mut v, "disk", "Disco", p, { mut v => text(mut v, "value", "${human_bytes(r.bytes_written)} · quedan ${human_bytes(r.disk_free)}", p.fg) })
@@ -51,8 +47,7 @@ priv fn draw_idle(mut v: ui.View<Msg>, s: actas.DaemonStatus, p: Palette) {
         text(mut v, "call", if c.platform is .Some(x) { "Llamada de $x detectada" } else { "Llamada detectada" }, p.fg, 18.0)
         para(mut v, "app", "${c.app} usa el micrófono${quoted(c.title)}", p.muted)
         v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-            button(mut v, "rec", "● Grabar", .Danger, p, .Ask(.AcceptSuggestion(false)))
-            button(mut v, "video", "Con pantalla", .Plain, p, .Ask(.AcceptSuggestion(true)))
+            button(mut v, "rec", "● Grabar", .Danger, p, .Ask(.AcceptSuggestion))
             button(mut v, "dismiss", "Ahora no", .Ghost, p, .Ask(.DismissSuggestion))
         }
     } else {
@@ -63,8 +58,7 @@ priv fn draw_idle(mut v: ui.View<Msg>, s: actas.DaemonStatus, p: Palette) {
             pill(mut v, "local", "● 100 % local", p.ok, p)
         }
         v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-            button(mut v, "rec", "● Grabar", .Danger, p, .Ask(.Start { title: .None, video: false }))
-            button(mut v, "video", "Con pantalla", .Plain, p, .Ask(.Start { title: .None, video: true }))
+            button(mut v, "rec", "● Grabar", .Danger, p, .Ask(.Start(.None)))
         }
     }
     if s.transcribing is .Some(j) {
